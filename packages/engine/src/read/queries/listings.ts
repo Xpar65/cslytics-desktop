@@ -9,7 +9,7 @@ import { AuthorityStore } from '../../db/authority.js';
 import type { CommandAuthority } from '../../db/alphabets.js';
 import { OPEN_STEP_STATES_SQL } from '../../db/work.js';
 import { priceChangeConfirmer } from '../../kernel/listing-price.js';
-import { assertAccountScope, queryPage, type PageEnvelope } from './paging.js';
+import { PAGE_READS, assertAccountScope, queryPage, type PageEnvelope } from './paging.js';
 
 /**
  * Every advertisement an account has standing, on every venue, in one list.
@@ -215,6 +215,7 @@ export function pageListings(database: EngineDatabase, request: ListingPageReque
     database,
     { ...request, sort, direction },
     'listings',
+    PAGE_READS.listings,
     `SELECT *, ${sortValue(sort, direction)} AS sortValue FROM (${sql})`,
     params,
     ['sortValue', 'accountId', 'venue', 'listingId']

@@ -4,7 +4,7 @@ import { OPEN_STEP_STATES_SQL } from '../../db/work.js';
 import type { CommandAuthority } from '../../db/alphabets.js';
 import { attemptLimit, RETRY_POLICY, retryPlan } from '../../kernel/retry-policy.js';
 import { readsPausedUntil } from '../../kernel/read-budget.js';
-import { assertAccountScope, bounded, queryPage, type ScopedPageRequest } from './paging.js';
+import { PAGE_READS, assertAccountScope, bounded, queryPage, type ScopedPageRequest } from './paging.js';
 
 /**
  * One member of an open command, joined to the item or stack it names and the action
@@ -57,9 +57,27 @@ export type WorkRow = {
   retryAt: string | null; attempt: number | null; attemptLimit: number | null;
   waitDeadline: string | null; readsPausedUntil: string | null;
   retryCause: RetryCause | null;
+  /**
+   * When Steam settles the trade the row's offer became, once the other side has accepted it: for a
+   * trade-protected trade, the end of its reversal period (`SETTLES_AT_SQL`). `null` on work that
+   * sent no offer, on an offer not accepted, and on a trade Steam reversed.
+   */
+  settlesAt: string | null;
 };
 export type RetryCause = 'inventory-lag' | 'rate-limit' | 'not-applied' | 'cooldown';
 export type WorkPage = { rows: WorkRow[] };
+
+/**
+ * The settlement date of the offer the row's hop sent (`s`), as the trades read takes it
+ * (`read/queries/trades.ts`): the offer's `settlement_date`, else its trade's `time_settlement`.
+ * Only for an offer Steam shows accepted and a trade it has not rolled back. It is Steam's date,
+ * not a judgement: whether it is still ahead is the reader's question, so the engine's clock is
+ * not asked here.
+ */
+const SETTLES_AT_SQL = `(SELECT COALESCE(so.settlement_date, st.settled_at) FROM trade_offer so
+      LEFT JOIN executed_trade st ON st.account_id=so.account_id AND st.trade_id=so.trade_id
+      WHERE so.account_id=s.account_id AND so.offer_id=s.offer_id AND so.status='ACCEPTED'
+        AND IFNULL(st.status,'') NOT IN ('ROLLED_BACK','REVERSED'))`;
 
 /** A source's row before the retry facts are added: what the carrying action's row says, when there is one. */
 type RawWorkRow = Omit<WorkRow, 'retryAt' | 'attempt' | 'attemptLimit' | 'waitDeadline' | 'readsPausedUntil' | 'retryCause'>
@@ -172,7 +190,8 @@ function memberOpenWork(database: EngineDatabase, accounts: readonly string[]): 
         WHEN g.def_index IS NOT NULL THEN g.def_index || '::' || g.quality || ':' || IFNULL(g.kit,'')
         ELSE ''
       END AS matchKey,
-      NULL AS hashName
+      NULL AS hashName,
+      ${SETTLES_AT_SQL} AS settlesAt
     FROM command c
     JOIN command_member m ON m.command_id=c.id
     ${MEMBER_HOP_JOINS}
@@ -223,6 +242,7 @@ function stepOpenWork(database: EngineDatabase, accounts: readonly string[]): Ra
         ${STEP_REASON_SQL} AS reason,
         IFNULL(i.def_index || ':' || IFNULL(i.paint_index,'') || ':' || i.quality || ':' || IFNULL(i.kit,''), '') AS matchKey,
         CASE WHEN s.local_id IS NULL THEN COALESCE(json_extract(s.params_json,'$.hashName'), b.hash_name, sb.hash_name) END AS hashName,
+        ${SETTLES_AT_SQL} AS settlesAt,
         ROW_NUMBER() OVER (
           PARTITION BY s.command_id, s.account_id, COALESCE(s.local_id, s.target_id, s.id)
           ORDER BY CASE WHEN s.state IN ${OPEN_STEP_STATES_SQL} THEN 0 WHEN s.state='FAILED' THEN 1 ELSE 2 END,
@@ -335,7 +355,7 @@ export function pageOpenWork(database: EngineDatabase, request: { accountIds: re
 
 export function pageCommandMembers(database: EngineDatabase, request: ScopedPageRequest & { commandId: string }) {
   const accounts = assertAccountScope(database, request.accountIds);
-  return queryPage(database, request, `command:${request.commandId}`, `SELECT m.account_id AS accountId, m.local_id AS memberId, m.state AS state, m.quantity AS quantity,
+  return queryPage(database, request, `command:${request.commandId}`, PAGE_READS['command-members'], `SELECT m.account_id AS accountId, m.local_id AS memberId, m.state AS state, m.quantity AS quantity,
     (SELECT s.action_id FROM work_step s WHERE s.command_id=m.command_id AND s.account_id=m.account_id AND s.local_id=m.local_id AND s.action_id IS NOT NULL ORDER BY s.ordinal DESC LIMIT 1) AS actionId
     FROM command_member m WHERE m.command_id=? AND m.account_id IN (${accounts.map(() => '?')})`, [request.commandId, ...accounts], ['accountId', 'memberId']);
 }

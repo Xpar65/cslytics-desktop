@@ -7,6 +7,7 @@ import { FactGroup, factsText, type Fact } from '../../components/FactGroup.js';
 import { TRADE_STATUS, formatDateTime, formatUsd, humanize, stateLabel } from '../../lib/labels.js';
 import { describeOrigin, describeTradeState, hadReversalPeriod, profileUrl, stageBadge, type NamedTradeEntry } from './trade-state.js';
 import { StageBadge, StageIcon } from './StageIcon.js';
+import { OfferAnswer } from './OfferAnswer.js';
 
 type AccountName = { id: string; name: string; avatarRef?: string | null | undefined };
 
@@ -23,12 +24,15 @@ const EVIDENCE: Readonly<Record<string, string>> = {
  * The origin leads because it is the question a person opens a trade to answer — "is this the
  * Redline I bought?" — and the sentence under it is the trade's state in words rather than codes.
  * Details holds the identifiers, the evidence for the origin, the walks it all rests on and the
- * status journal, each fact copyable, for the times the words are not enough.
+ * status journal, each fact copyable, for the times the words are not enough. An offer the account
+ * received and Steam shows open can be accepted or declined from under its state (`OfferAnswer`);
+ * `onChanged` re-reads the trade once one was pressed.
  */
-export function TradeHeader({ entry, accounts, multiAccount }: {
+export function TradeHeader({ entry, accounts, multiAccount, onChanged }: {
   entry: NamedTradeEntry;
   accounts: readonly AccountName[];
   multiAccount: boolean;
+  onChanged: () => void;
 }): React.JSX.Element {
   const nameOf = (id: string): string => accounts.find((account) => account.id === id)?.name ?? id;
   const account = nameOf(entry.accountId);
@@ -60,6 +64,7 @@ export function TradeHeader({ entry, accounts, multiAccount }: {
           {state.detail ? <div className="caption">{state.detail}</div> : null}
         </div>
       </div>
+      <OfferAnswer entry={entry} onChanged={onChanged} />
       <TradeDetails entry={entry} account={account} peer={peer} />
     </section>
   );

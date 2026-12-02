@@ -109,6 +109,15 @@ export type ValuationTotal = BaseSum & { base: string; subtotals: CurrencySubtot
 
 export type CategoryShare = { category: string; cents: number; units: number; complete: boolean };
 
+/** The three figures a valuation sums: the mid price, the float value and a sale into the bids. */
+export type ValuationSeries = 'mid' | 'float' | 'liquidation';
+
+/**
+ * One native subtotal: a series' figure for one category in one currency. Never converted, because
+ * a history keeps it and converts it later at the rate of its own day (valuation history plan D3).
+ */
+export type ValuationPart = { series: ValuationSeries; category: string; currency: string; cents: number; units: number };
+
 /**
  * How the float value priced the skins the market value priced. `units` and `kinds` are at their
  * floats; `withoutCurve` are skins CSlytics was asked for and has no Steam fair line for, and
@@ -137,6 +146,13 @@ export type Valuation = {
   units: { total: number; priced: number; unpriced: number };
   unpricedUnitsByReason: Partial<Record<UnpricedReason, number>>;
   byCategory: CategoryShare[];
+  /**
+   * The three totals' native subtotals, split by the position's category, sorted by series, category
+   * and currency. For each series they add up, per currency, to that total's `subtotals`, because
+   * every figure enters both through one call: a history that stores these and drops the totals can
+   * rebuild every total, and its category breakdown cannot disagree with its line.
+   */
+  parts: ValuationPart[];
   oldestObservedAt: string | null;
   newestObservedAt: string | null;
   fx: { asOf: string; stale: boolean } | null;
@@ -263,6 +279,10 @@ function total(base: string, fx: FxRates | null, perCurrency: Map<string, { cent
   return { base, ...sumInBase(subtotals, base), subtotals };
 }
 
+/** An order that is the same on every machine, whatever its locale: the parts are stored and compared. */
+function byCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 
 /**
  * A skin at its floats on its curve's fair line, or `null` when the curve cannot price it: no
@@ -287,9 +307,8 @@ function curvePrice(position: Position, record: StoredCurve | undefined): { cent
 export function valuePositions(input: ValuationInput): Valuation {
   const { base, fx } = input;
   const positions: ValuedPosition[] = [];
-  const market = new Map<string, { cents: number; units: number }>();
-  const floating = new Map<string, { cents: number; units: number }>();
-  const liquid = new Map<string, { cents: number; units: number }>();
+  const totals: Record<ValuationSeries, Map<string, { cents: number; units: number }>> = { mid: new Map(), float: new Map(), liquidation: new Map() };
+  const parts = new Map<string, ValuationPart>();
   const categories = new Map<string, { cents: number; units: number; complete: boolean }>();
   const unpricedUnitsByReason: Partial<Record<UnpricedReason, number>> = {};
   const kinds = new Set<string>();
@@ -308,11 +327,19 @@ export function valuePositions(input: ValuationInput): Valuation {
   let newest: string | null = null;
   let oldestCurve: string | null = null;
 
-  const add = (map: Map<string, { cents: number; units: number }>, currency: string, cents: number, count: number): void => {
-    const sum = map.get(currency) ?? { cents: 0, units: 0 };
+  // The one way a figure enters a total: its currency's subtotal and its category's part move
+  // together, so the parts can never disagree with the totals they are kept in place of.
+  const add = (series: ValuationSeries, position: Position, currency: string, cents: number, count: number): void => {
+    const sum = totals[series].get(currency) ?? { cents: 0, units: 0 };
     sum.cents += cents;
     sum.units += count;
-    map.set(currency, sum);
+    totals[series].set(currency, sum);
+    const category = position.category ?? 'Other';
+    const key = `${series}\u0000${category}\u0000${currency}`;
+    const part = parts.get(key) ?? { series, category, currency, cents: 0, units: 0 };
+    part.cents += cents;
+    part.units += count;
+    parts.set(key, part);
   };
   const unpriced = (position: Position, reason: UnpricedReason): void => {
     positions.push({ ...position, priced: false, reason });
@@ -359,15 +386,15 @@ export function valuePositions(input: ValuationInput): Valuation {
       marketValue: marketFigure, liquidation: { value: figure(sold.cents, code, base, fx), absorbedUnits: sold.absorbedUnits }, atFloat
     };
     positions.push(row);
-    add(market, code, marketCents, position.quantity);
-    add(liquid, code, sold.cents, sold.absorbedUnits);
+    add('mid', position, code, marketCents, position.quantity);
+    add('liquidation', position, code, sold.cents, sold.absorbedUnits);
     if (code !== base && marketFigure.converted === null) {
       // The figure exists in its own currency and is shown there; it cannot join a total, so it
       // counts as unpriced for the totals' purposes: `units.priced` is what the base figure holds,
       // and priced plus every reason adds up to the whole. The float value leaves it out with the
       // market value, so the two cover the same units.
       unpricedUnitsByReason['no-rate'] = (unpricedUnitsByReason['no-rate'] ?? 0) + position.quantity;
-      add(floating, code, marketCents, position.quantity);
+      add('float', position, code, marketCents, position.quantity);
       const category = categories.get(position.category ?? 'Other') ?? { cents: 0, units: 0, complete: true };
       category.units += position.quantity;
       category.complete = false;
@@ -379,12 +406,12 @@ export function valuePositions(input: ValuationInput): Valuation {
     // The float value: this skin at its floats when its curve prices it and that figure can join the
     // base, else the market value's own figure for it, so a missing rate never makes it a floor.
     if (curve !== null && atFloat !== null && (curve.code === base || atFloat.value.converted !== null)) {
-      add(floating, curve.code, curve.cents, position.quantity);
+      add('float', position, curve.code, curve.cents, position.quantity);
       curveKinds.add(kind);
       curveUnits += position.quantity;
       if (oldestCurve === null || curve.computedAt < oldestCurve) oldestCurve = curve.computedAt;
     } else {
-      add(floating, code, marketCents, position.quantity);
+      add('float', position, code, marketCents, position.quantity);
       if (curve === null && position.floats.length > 0) {
         // A skin the curve could not price: asked and without a fair line, or not asked yet.
         if (record === undefined) { notAskedKinds.add(kind); notAskedUnits += position.quantity; }
@@ -400,9 +427,9 @@ export function valuePositions(input: ValuationInput): Valuation {
 
   return {
     base,
-    marketValue: total(base, fx, market),
-    floatValue: total(base, fx, floating),
-    liquidation: total(base, fx, liquid),
+    marketValue: total(base, fx, totals.mid),
+    floatValue: total(base, fx, totals.float),
+    liquidation: total(base, fx, totals.liquidation),
     positions,
     kinds: { total: kinds.size, priced: pricedKinds.size, unpriced: kinds.size - pricedKinds.size },
     units: { total: units, priced: pricedUnits, unpriced: units - pricedUnits },
@@ -410,6 +437,7 @@ export function valuePositions(input: ValuationInput): Valuation {
     byCategory: [...categories.entries()]
       .map(([category, sum]) => ({ category, cents: sum.cents, units: sum.units, complete: sum.complete }))
       .sort((a, b) => b.cents - a.cents || a.category.localeCompare(b.category)),
+    parts: [...parts.values()].sort((a, b) => byCodeUnits(a.series, b.series) || byCodeUnits(a.category, b.category) || byCodeUnits(a.currency, b.currency)),
     oldestObservedAt: oldest,
     newestObservedAt: newest,
     fx: fx === null ? null : { asOf: fx.asOf, stale: fx.stale },

@@ -14,6 +14,10 @@ import { formatDateTime } from '../../lib/time.js';
  * cleared once it has been sent. The host's build is shown beside this desktop's version because
  * the two are meant to be built together (D8): when they were not, a command the host does not
  * know answers with the host's own sentence and nothing else is disabled.
+ *
+ * *Use this computer* keeps the host: back on the local engine the form opens on its address and
+ * label, and Connect with the token left blank uses the stored one. Delete forgets the address,
+ * the label and the token together; the local engine keeps running, so nothing reloads.
  */
 export function EngineHostPanel(): React.JSX.Element {
   const [status, setStatus] = useState<EngineStatus | null>(null);
@@ -26,9 +30,10 @@ export function EngineHostPanel(): React.JSX.Element {
   const read = useCallback((): void => {
     void engine.engineStatus().then((next) => {
       setStatus(next);
-      if (next.kind === 'remote') {
-        setUrl((current) => current || next.url);
-        setLabel((current) => current || next.label);
+      const host = next.kind === 'remote' ? next : next.saved;
+      if (host) {
+        setUrl((current) => current || host.url);
+        setLabel((current) => current || host.label);
       }
     }).catch((failure: unknown) => setError(message(failure)));
   }, []);
@@ -67,7 +72,23 @@ export function EngineHostPanel(): React.JSX.Element {
     }
   }
 
+  async function forget(): Promise<void> {
+    setBusy(true);
+    setError(null);
+    try {
+      setStatus(await engine.forgetHost());
+      setUrl('');
+      setLabel('');
+      setToken('');
+    } catch (failure) {
+      setError(message(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const remote = status?.kind === 'remote' ? status : null;
+  const saved = status?.kind === 'local' ? status.saved : null;
   const state = remote ? describeState(remote) : null;
 
   return (
@@ -84,6 +105,7 @@ export function EngineHostPanel(): React.JSX.Element {
         <KeyValue rows={[
           { label: 'Engine', value: status === null ? '…' : remote ? `${remote.label} · ${remote.url}` : 'On this computer' },
           { label: 'This desktop', value: status ? `CSlytics ${status.desktopVersion}` : '…' },
+          ...(saved ? [{ label: 'Saved host', value: `${saved.label} · ${saved.url}` }] : []),
           ...(remote ? [
             { label: 'Host build', value: remote.build ?? 'Not reported by this host' },
             { label: 'Accounts', value: remote.accounts.length === 0 ? (remote.state === 'connected' ? 'None' : '…') : remote.accounts.join(', ') },
@@ -104,7 +126,7 @@ export function EngineHostPanel(): React.JSX.Element {
         <Field label="Label">
           <input className="input" type="text" value={label} disabled={busy} maxLength={64} placeholder="Optional" autoComplete="off" onChange={(event) => setLabel(event.target.value)} />
         </Field>
-        <Field label="Token" hint={remote ? 'Leave blank to keep the one already stored.' : 'Kept encrypted on this computer.'}>
+        <Field label="Token" hint={remote || saved ? 'Leave blank to keep the one already stored.' : 'Kept encrypted on this computer.'}>
           <input className="input" type="password" value={token} disabled={busy} autoComplete="off" onChange={(event) => setToken(event.target.value)} />
         </Field>
         <div className="toolbar">
@@ -112,8 +134,13 @@ export function EngineHostPanel(): React.JSX.Element {
             {remote ? 'Reconnect' : 'Connect to host'}
           </Button>
           {remote ? (
-            <Button icon="unlink" disabled={busy} onClick={() => void disconnect()} title="Back to the engine on this computer. The host keeps running; the token stays stored.">
+            <Button icon="unlink" disabled={busy} onClick={() => void disconnect()} title="Back to the engine on this computer. The host keeps running, and its address and token stay saved here to connect again.">
               Use this computer
+            </Button>
+          ) : null}
+          {saved ? (
+            <Button variant="danger" icon="trash" disabled={busy} onClick={() => void forget()} title="Forgets this host's address, label and stored token. The host itself is not touched.">
+              Delete
             </Button>
           ) : null}
         </div>

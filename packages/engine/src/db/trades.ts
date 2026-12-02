@@ -1,6 +1,13 @@
 import type { EngineDatabase } from './database.js';
 import { OPEN_STEP_STATES_SQL } from './work.js';
 
+/** A person's answer to an offer they received (requirements §3.7.2). */
+export type OfferResponse = 'accept' | 'decline';
+/** The command each answer is admitted as: what the work panel words it by, and what the trade entry reads it back by. */
+export const OFFER_RESPONSE_COMMANDS: Readonly<Record<OfferResponse, string>> = { accept: 'TRADE_OFFER_ACCEPT', decline: 'TRADE_OFFER_DECLINE' };
+/** The action that carries each answer's request: its kind names the route Steam is asked by. */
+export const OFFER_RESPONSE_ACTIONS: Readonly<Record<OfferResponse, string>> = { accept: 'ACCEPT_TRADE_OFFER', decline: 'DECLINE_TRADE_OFFER' };
+
 export type TradeOfferRow = {
   account_id: string; offer_id: string; trade_id: string | null; counterparty_steam_id64: string;
   direction: 'SENT' | 'RECEIVED'; state_code: number; status: string; confirmation_method: number | null;
@@ -45,6 +52,28 @@ export type TradeLineRow = {
   class_id: string; instance_id: string; quantity: number; market_hash_name: string | null;
   attributes_json: string; local_id: string | null; candidates_json: string; observation_id: number;
 };
+
+/**
+ * The comparisons a walk makes before it writes: an offer's own lines, a trade's lines, and the
+ * offers a complete walk stopped showing. Each is registered in `tests/unit/query-plans.registry.ts`, word for word.
+ */
+const OFFER_LINES_SQL = "SELECT * FROM trade_line WHERE account_id=? AND offer_id=? AND line_key LIKE 'offer:%'";
+const TRADE_LINES_SQL = 'SELECT * FROM trade_line WHERE account_id=? AND trade_id=?';
+const OFFERS_LEFT_SQL = 'SELECT COUNT(*) AS n FROM trade_offer WHERE account_id=? AND last_seen_obs<>? AND last_seen_obs>=?';
+
+/**
+ * Whether a line as stored is the line a write would leave. An offer's lines are replaced whole, so every column counts;
+ * a trade's are upserted, where a value the read left out keeps the stored one and the columns only an insert writes
+ * never change. A line's `observation_id` is the read that wrote it and is never compared.
+ */
+function sameLine(stored: TradeLineRow, read: TradeLineRow, write: 'replace' | 'upsert'): boolean {
+  const kept = <T>(next: T | null, held: T | null): boolean => (write === 'upsert' && next === null) || next === held;
+  if (!kept(read.trade_id, stored.trade_id) || !kept(read.new_asset_id, stored.new_asset_id) || !kept(read.market_hash_name, stored.market_hash_name)
+    || !kept(read.local_id, stored.local_id) || read.attributes_json !== stored.attributes_json || read.candidates_json !== stored.candidates_json) return false;
+  return write === 'upsert' || (stored.line_key === read.line_key && stored.offer_id === read.offer_id && stored.side === read.side && stored.app_id === read.app_id
+    && stored.context_id === read.context_id && stored.asset_id === read.asset_id && stored.class_id === read.class_id
+    && stored.instance_id === read.instance_id && stored.quantity === read.quantity);
+}
 
 /**
  * The trade record: offers, executed trades, their lines and the status journal, over the one
@@ -122,6 +151,65 @@ export class TradeStore {
         row.status_code, row.status, row.updated_at ?? row.initiated_at, row.observation_id);
     }
     return { changed };
+  }
+
+  /**
+   * Whether `upsertTradeOffer`, the message and the offer's lines would write nothing new for this read of an offer:
+   * every column the upsert writes holds what was read (a trade id or settlement date the read left out keeps the
+   * stored one, as the upsert does), and the offer's lines are exactly `lines`, which a write replaces whole. Never
+   * the walk's own mark, `last_seen_obs`, which `sawTradeOffer` moves. `listedSince` is the newest complete offers walk
+   * before this one: an offer it no longer showed reads as ended (`read/queries/trades.ts`, `listed`), so one this walk
+   * shows again has changed.
+   */
+  offerUnchanged(row: Omit<TradeOfferRow, 'first_seen_obs' | 'last_seen_obs' | 'settlement_date'> & { settlement_date?: string | null },
+    message: string | null, lines: readonly TradeLineRow[], listedSince: number | null): boolean {
+    const stored = this.db.statement('SELECT * FROM trade_offer WHERE account_id=? AND offer_id=?').get(row.account_id, row.offer_id) as (TradeOfferRow & { message: string | null }) | undefined;
+    if (!stored || (listedSince !== null && stored.last_seen_obs < listedSince)) return false;
+    if ((row.trade_id !== null && row.trade_id !== stored.trade_id) || stored.counterparty_steam_id64 !== row.counterparty_steam_id64
+      || stored.direction !== row.direction || stored.state_code !== row.state_code || stored.status !== row.status
+      || stored.confirmation_method !== row.confirmation_method || stored.escrow_until !== row.escrow_until || stored.expires_at !== row.expires_at
+      || stored.updated_at !== row.updated_at || ((row.settlement_date ?? null) !== null && row.settlement_date !== stored.settlement_date)
+      || stored.message !== message) return false;
+    // Both in key order, sorted here: an `ORDER BY` lets the planner walk every line of the account by its key instead.
+    const byKey = (left: TradeLineRow, right: TradeLineRow): number => (left.line_key < right.line_key ? -1 : left.line_key > right.line_key ? 1 : 0);
+    const held = (this.db.statement(OFFER_LINES_SQL).all(row.account_id, row.offer_id) as TradeLineRow[]).sort(byKey);
+    const read = [...lines].sort(byKey);
+    return held.length === read.length && held.every((line, index) => sameLine(line, read[index]!, 'replace'));
+  }
+
+  /**
+   * Whether `upsertExecutedTrade` and the trade's line upserts would write nothing new for this read of an executed
+   * trade, with the upserts' own rule that a value the read left out keeps the stored one. Never `last_seen_obs`, which
+   * `sawExecutedTrade` moves; never a line's `observation_id`.
+   */
+  executedTradeUnchanged(row: Omit<ExecutedTradeRow, 'first_seen_obs' | 'last_seen_obs'>, lines: readonly TradeLineRow[]): boolean {
+    const stored = this.executedTrade(row.account_id, row.trade_id);
+    if (!stored || stored.status_code !== row.status_code || stored.status !== row.status
+      || (row.offer_id !== null && row.offer_id !== stored.offer_id) || (row.updated_at !== null && row.updated_at !== stored.updated_at)
+      || (row.settled_at !== null && row.settled_at !== stored.settled_at) || (row.reverses_trade_id !== null && row.reverses_trade_id !== stored.reverses_trade_id)) return false;
+    const held = new Map((this.db.statement(TRADE_LINES_SQL).all(row.account_id, row.trade_id) as TradeLineRow[]).map((line) => [line.line_key, line]));
+    return lines.every((line) => { const stored = held.get(line.line_key); return stored !== undefined && sameLine(stored, line, 'upsert'); });
+  }
+
+  /** A read showed an offer as the record states it: it names that walk, which every "seen by the latest walk" reader asks. */
+  sawTradeOffer(accountId: string, offerId: string, observationId: number): void {
+    this.db.statement('UPDATE trade_offer SET last_seen_obs=? WHERE account_id=? AND offer_id=?').run(observationId, accountId, offerId);
+    this.db.saw(accountId, 'trade_offer');
+  }
+
+  /** A read showed an executed trade as the record states it: it names that walk (`readTradeEntry` `lastSeenAt`). */
+  sawExecutedTrade(accountId: string, tradeId: string, observationId: number): void {
+    this.db.statement('UPDATE executed_trade SET last_seen_obs=? WHERE account_id=? AND trade_id=?').run(observationId, accountId, tradeId);
+    this.db.saw(accountId, 'executed_trade');
+  }
+
+  /**
+   * How many offers a complete walk stopped showing that the newest complete walk before it showed, or that a walk
+   * after that one showed: each reads as ended now (`listed`), so each is a change to the trade list. Asked once a
+   * complete walk, after its sightings are written. Registered in `tests/unit/query-plans.registry.ts`.
+   */
+  offersLeftTheWalk(accountId: string, observationId: number, listedSince: number | null): number {
+    return (this.db.statement(OFFERS_LEFT_SQL).get(accountId, observationId, listedSince ?? 0) as { n: number }).n;
   }
 
   upsertTradeLine(row: TradeLineRow): void {

@@ -1,10 +1,10 @@
 import {
-  addSums, convert, currencyById, dayOf, sumInBase, unitPrice, valuePositions,
-  type Converted, type FillEntry, type FxRates, type NameStatus, type Position, type StoredBook, type StoredPrice, type Valuation,
-  type ValuationInput, type ValuedPosition
+  addSums, convert, currencyById, hourOf, pointOf, pointRefusal, rangeStart, sumInBase, unitPrice, valuationSeries, valuePositions,
+  type Converted, type FillEntry, type FxRates, type HistoryRange, type PointRefusal, type Position, type StoredPrice, type Valuation,
+  type ValuationHistory, type ValuationInput, type ValuedPosition, type WalletPart
 } from '@cslytics/market-data';
 import type { AccountHoldings, InventoryPositionRow, PositionsEnvelope } from '@cslytics/engine';
-import { kindKey } from '@cslytics/ports';
+import { CSFLOAT_CURRENCY, kindKey } from '@cslytics/ports';
 import { baseCurrencyOf, type DesktopSettings, type EngineCommand } from '../../shared/api.js';
 import type {
   AccountFigures, BaseSum, BookConverted, CurvesSource, ItemBook, ItemCurve, ItemHistory, ItemHolding, ItemPage, ItemVariants, ObservedByCurrency, ObservedFigure,
@@ -34,6 +34,8 @@ export type PortfolioDeps = {
   /** An account's own read of a book, for a wallet the anonymous book is not priced for (plan D17). */
   accountBooks: AccountBooks;
   now?: () => Date;
+  /** Where a valuation point that could not be written is reported; the read it was part of still answers. */
+  log?: (message: string, detail?: unknown) => void;
 };
 
 /** The catalogue's def index for a storage unit: held, never priced. */
@@ -66,13 +68,15 @@ function figure(cents: number, currency: string, base: string, fx: FxRates | nul
 
 type ObservedCents = {
   steam: number; steamPending: number; csfloat: number; csfloatPending: number;
-  reserved: number; listed: number; onHold: number; buyOrders: number;
+  reserved: number; listed: number; onHold: number; buyOrders: number; csfloatListings: number; csfloatBuyOrders: number;
 };
 
-const NO_CENTS: ObservedCents = { steam: 0, steamPending: 0, csfloat: 0, csfloatPending: 0, reserved: 0, listed: 0, onHold: 0, buyOrders: 0 };
+const NO_CENTS: ObservedCents = {
+  steam: 0, steamPending: 0, csfloat: 0, csfloatPending: 0, reserved: 0, listed: 0, onHold: 0, buyOrders: 0, csfloatListings: 0, csfloatBuyOrders: 0
+};
 
 const OBSERVED_KEYS: readonly ObservedKey[] = [
-  'steam', 'steamPending', 'csfloat', 'csfloatPending', 'wallets', 'reserved', 'listed', 'onHold', 'listings', 'buyOrders'
+  'steam', 'steamPending', 'csfloat', 'csfloatPending', 'wallets', 'reserved', 'listed', 'onHold', 'listings', 'buyOrders', 'csfloatListings', 'csfloatBuyOrders'
 ];
 
 /**
@@ -80,7 +84,8 @@ const OBSERVED_KEYS: readonly ObservedKey[] = [
  *
  * Every Steam figure is in the Steam wallet's currency, and an account whose wallet has never been
  * observed has no currency for them, so they are left out. The CSFloat balance is in its own
- * currency whatever the Steam wallet's, so one account can put money into two groups.
+ * currency whatever the Steam wallet's, so one account can put money into two groups, and so are
+ * its listings and buy orders: CSFloat names both in US dollars.
  */
 export function observedByCurrency(holdings: readonly AccountHoldings[], base: string, fx: FxRates | null): ObservedByCurrency[] {
   const groups = new Map<string, { accounts: Set<string>; cents: ObservedCents }>();
@@ -107,6 +112,14 @@ export function observedByCurrency(holdings: readonly AccountHoldings[], base: s
       csfloat.csfloat += row.csfloatWallet.availableCents;
       csfloat.csfloatPending += row.csfloatWallet.pendingCents;
     }
+    // The book's money stands whether or not the balance was read: a key whose /me failed still has
+    // the listings its last stall walk showed. An engine host on an older build sends no book.
+    const book = row.csfloatMarket;
+    if (book && (book.listedCents > 0 || book.buyOrderOpenCents > 0)) {
+      const group = groupOf(CSFLOAT_CURRENCY, row.accountId)!;
+      group.csfloatListings += book.listedCents;
+      group.csfloatBuyOrders += book.buyOrderOpenCents;
+    }
   }
   return [...groups.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([currency, { accounts, cents }]) => {
     const at = (value: number): ObservedFigure => figure(value, currency, base, fx);
@@ -124,7 +137,9 @@ export function observedByCurrency(holdings: readonly AccountHoldings[], base: s
       listed: at(cents.listed),
       onHold: at(cents.onHold),
       listings: at(cents.listed + cents.onHold),
-      buyOrders: at(cents.buyOrders)
+      buyOrders: at(cents.buyOrders),
+      csfloatListings: at(cents.csfloatListings),
+      csfloatBuyOrders: at(cents.csfloatBuyOrders)
     };
   });
 }
@@ -168,15 +183,16 @@ export async function portfolioValuation(deps: PortfolioDeps, accountIds: readon
   const observed = observedByCurrency(holdings, base, fx);
   const inBase = observedInBase(observed, base);
   const wallet = inBase.wallets;
-  const lastSnapshotDay = deps.host.store.valuationSnapshots(accountIds).reduce<string | null>((latest, row) => (latest === null || row.day > latest ? row.day : latest), null);
 
   if (positions.kind !== 'positions') {
     // Nothing is held for pricing, so there is nothing to wait for: the page shows the observed
-    // money and says the scope is too large to appraise, rather than "pricing" for ever.
+    // money and says the scope is too large to appraise, rather than "pricing" for ever. Nothing is
+    // recorded either: the recorder asks for each account alone, and an account under the cap gets
+    // its point there.
     return {
       base, settings: settings.currency, valuation: null, needsFilter: { groups: positions.groups, cap: positions.cap }, observed, observedInBase: inBase, wallet,
       total: { cents: null, complete: false, missingCurrencies: wallet.missingCurrencies }, accounts: accountFigures(holdings, null, base, fx),
-      status: deps.host.status(), fill: deps.host.fill(), valued: true, floatValued: true, lastSnapshotDay, observedIn: null, prices: null, curves: null
+      status: deps.host.status(), fill: deps.host.fill(), valued: true, floatValued: true, observedIn: null, prices: null, curves: null
     };
   }
 
@@ -185,7 +201,7 @@ export async function portfolioValuation(deps: PortfolioDeps, accountIds: readon
   // CSlytics's Steam float curve for every skin, which the float value prices each unit by (plan D7);
   // the market value never reads one. Only the copies already held are read here; the curve fill
   // asks for the rest.
-  const skins = [...new Set(rows.filter((row) => row.name !== null && row.unpriced === null && row.floats.length > 0).map((row) => row.name!))];
+  const skins = skinNames(rows);
   const curves = deps.host.store.curves('steam', skins);
   const valuation = valuePositions({ positions: rows, books, statuses, fx, base, curves, ...(snapshot ? { snapshot } : {}) });
 
@@ -207,10 +223,17 @@ export async function portfolioValuation(deps: PortfolioDeps, accountIds: readon
   const total = totalInBase(wallet, valuation, base);
   const observedIn = newestBookCurrency(valuation);
 
-  // The day's snapshot, only over a finished fill and settled walks (plan D12, §8 e): a figure taken
-  // mid-fill or over an unfinished walk is a floor, and a floor must not become history.
-  if (deps.host.filled() && holdings.every((row) => row.inventory.settled && row.market.settled)) {
-    writeSnapshots(deps, holdings, rows, books, statuses, fx, base, snapshot);
+  // This hour's point for every account in view, through the same writer and the same gate the
+  // recorder uses (valuation history plan D7, D8): an open Portfolio keeps the hour's point current,
+  // and a figure over half the books is refused by the figure itself, whatever the fill is doing. A
+  // point that cannot be written is reported and costs the page nothing.
+  const now = (deps.now ?? (() => new Date()))();
+  for (const row of holdings) {
+    try {
+      recordAccountPoint(deps, { row, positions: rows, prices: { books, statuses, ...(snapshot ? { snapshot } : {}) }, fx, base, now });
+    } catch (error) {
+      (deps.log ?? defaultLog)(`valuation point for ${row.accountId} not written`, error);
+    }
   }
 
   const prices: PricesSource | null = snapshotHeld === null || valuation.snapshot === null ? null : {
@@ -222,8 +245,140 @@ export async function portfolioValuation(deps: PortfolioDeps, accountIds: readon
 
   return {
     base, settings: settings.currency, valuation, needsFilter: null, observed, observedInBase: inBase, wallet, total,
-    accounts: accountFigures(holdings, valuation, base, fx), status, fill: deps.host.fill(), valued, floatValued, lastSnapshotDay, observedIn, prices, curves: curvesSource
+    accounts: accountFigures(holdings, valuation, base, fx), status, fill: deps.host.fill(), valued, floatValued, observedIn, prices, curves: curvesSource
   };
+}
+
+function defaultLog(message: string, detail?: unknown): void {
+  console.warn(message, detail ?? '');
+}
+
+/** The skins among positions: a name the float curve could price, held with a float. */
+function skinNames(rows: readonly Position[]): string[] {
+  return [...new Set(rows.filter((row) => row.name !== null && row.unpriced === null && row.floats.length > 0).map((row) => row.name!))];
+}
+
+/**
+ * What one account's point came to. `written: false` with no refusal is an hour that already holds
+ * a point at least as full: kept, or not asked again.
+ */
+export type RecordOutcome = { accountId: string; written: boolean; refusal: PointRefusal | null };
+
+/** The prices a set of positions was read with: CSlytics's snapshot, the books cached here, and each name's last answer. */
+export type PointPrices = Pick<ValuationInput, 'books' | 'statuses' | 'snapshot'>;
+
+/**
+ * Each venue's balance, spendable and pending together, in its own currency (valuation history plan
+ * §5.2). A Steam wallet whose currency has never been observed has no code to keep its cents under,
+ * so it is left out, as `observedByCurrency` leaves it out of the page.
+ */
+function walletParts(row: AccountHoldings): WalletPart[] {
+  const parts: WalletPart[] = [];
+  const steam = currencyById(row.currency)?.code;
+  if (row.wallet && steam !== undefined) parts.push({ category: 'steam', currency: steam, cents: row.wallet.balanceCents + row.wallet.delayedBalanceCents });
+  const csfloat = row.csfloatWallet ? currencyById(row.csfloatWallet.currency)?.code : undefined;
+  if (row.csfloatWallet && csfloat !== undefined) parts.push({ category: 'csfloat', currency: csfloat, cents: row.csfloatWallet.availableCents + row.csfloatWallet.pendingCents });
+  return parts;
+}
+
+/**
+ * The one writer of valuation points (valuation history plan D7, D8). It values one account alone,
+ * from the prices it is handed and the curves already held here, asks `pointRefusal`, and writes the
+ * point the valuation makes. It reads nothing from a network and replaces no held set, so the page
+ * and the recorder can both call it.
+ *
+ * The float series is kept only when it is the float value (plan D9): the grant holds the curves
+ * feature and every held skin has a curve record, a copy or a recorded absence. Without the feature
+ * no curve is read at all, since a cached copy of one is still what the feature gates.
+ */
+export function recordAccountPoint(
+  deps: Pick<PortfolioDeps, 'host'>,
+  input: { row: AccountHoldings; positions: readonly Position[]; prices: PointPrices; fx: FxRates | null; base: string; now: Date }
+): RecordOutcome {
+  const { row, prices, fx, base, now } = input;
+  const accountId = row.accountId;
+  const own = input.positions.filter((position) => position.accountId === accountId);
+  const granted = deps.host.curves.status().state !== 'no-feature';
+  const curves = granted ? deps.host.store.curves('steam', skinNames(own)) : undefined;
+  const valuation = valuePositions({
+    positions: own, books: prices.books, fx, base,
+    ...(prices.statuses ? { statuses: prices.statuses } : {}),
+    ...(prices.snapshot ? { snapshot: prices.snapshot } : {}),
+    ...(curves ? { curves } : {})
+  });
+  const wallets = walletParts(row);
+  const refusal = pointRefusal({
+    valuation,
+    settled: row.inventory.settled && row.market.settled,
+    walletObserved: row.wallet !== null || row.csfloatWallet !== null,
+    now
+  });
+  if (refusal !== null) return { accountId, written: false, refusal };
+  const point = pointOf({ accountId, now, valuation, wallets, float: granted && valuation.curves.notAsked.units === 0 });
+  return { accountId, written: deps.host.store.putValuationPoint(point), refusal: null };
+}
+
+/** The most accounts one `portfolio.read` names (the command's own bound). */
+const PORTFOLIO_READ_MAX = 32;
+
+/**
+ * The recorder's pass (valuation history plan D7, §5.3): every account the engine knows gets this
+ * hour's point, unless it has one already, and old hours are thinned.
+ *
+ * From what main already holds and nothing else. It sends the engine three reads of its record
+ * (`accounts.list`, `portfolio.read`, `inventory.positions`), none of which starts a walk or signs
+ * an account in, and prices from the cache as the page does. It never asks Steam or CSlytics for a
+ * price and never replaces the scheduler's or the curve fill's held set: a background writer that
+ * read Steam would spend the machine's order-book budget on a page nobody has open, and one that
+ * held names would rewrite the open page's fill under it. An account the engine summarises no
+ * positions for is `too-many-kinds`. One outcome per account, in the order the engine lists them.
+ */
+export async function recordValuation(deps: PortfolioDeps, now: Date): Promise<RecordOutcome[]> {
+  const listed = await deps.invoke({ type: 'accounts.list' }) as Array<{ id: string }>;
+  const hour = hourOf(now.toISOString());
+  const outcomes = new Map<string, RecordOutcome>();
+  const due: string[] = [];
+  for (const { id } of listed) {
+    if (deps.host.store.hasValuationPoint(id, hour)) outcomes.set(id, { accountId: id, written: false, refusal: null });
+    else due.push(id);
+  }
+  if (due.length > 0) {
+    const base = baseCurrencyOf(deps.settings());
+    const fx = deps.host.store.latestFx() ?? null;
+    const holdings: AccountHoldings[] = [];
+    for (let start = 0; start < due.length; start += PORTFOLIO_READ_MAX) {
+      holdings.push(...await deps.invoke({ type: 'portfolio.read', accountIds: due.slice(start, start + PORTFOLIO_READ_MAX) }) as AccountHoldings[]);
+    }
+    for (const row of holdings) {
+      const positions = await deps.invoke({ type: 'inventory.positions', accountIds: [row.accountId] }) as PositionsEnvelope;
+      if (positions.kind !== 'positions') {
+        outcomes.set(row.accountId, { accountId: row.accountId, written: false, refusal: 'too-many-kinds' });
+        continue;
+      }
+      const named = deps.catalogue.enrich(positions.rows).map(toPosition);
+      const { snapshot, books, statuses } = pricesFor(deps, named);
+      outcomes.set(row.accountId, recordAccountPoint(deps, { row, positions: named, prices: { books, statuses, ...(snapshot ? { snapshot } : {}) }, fx, base, now }));
+    }
+  }
+  deps.host.store.thinValuationPoints(now);
+  return listed.flatMap(({ id }) => {
+    const outcome = outcomes.get(id);
+    return outcome ? [outcome] : [];
+  });
+}
+
+/**
+ * `portfolio.history`: the points of a range, each account carried forward from its newest point
+ * before it, converted at each point's own day's rate into the base the valuation is shown in
+ * (valuation history plan D10, D11). The window draws what comes back and computes nothing.
+ */
+export function portfolioHistory(deps: Pick<PortfolioDeps, 'host' | 'settings' | 'now'>, accountIds: readonly string[], range: HistoryRange): ValuationHistory {
+  const now = (deps.now ?? (() => new Date()))();
+  const store = deps.host.store;
+  const since = rangeStart(range, now);
+  const points = store.valuationPoints(accountIds, since);
+  const before = since === null ? [] : store.valuationPointsBefore(accountIds, since);
+  return valuationSeries({ points, before, fxAt: (day) => store.fxAt(day) ?? null, base: baseCurrencyOf(deps.settings()), range });
 }
 
 /**
@@ -301,28 +456,6 @@ function newestBookCurrency(valuation: Valuation): string | null {
     if (newest === null || row.observedAt > newest.at) newest = { at: row.observedAt, currency: row.bookCurrency };
   }
   return newest === null ? null : currencyById(newest.currency)?.code ?? null;
-}
-
-/** The day's figures per account: the market value at the mid price, and what a sale into the bids would return. */
-function writeSnapshots(
-  deps: PortfolioDeps, holdings: readonly AccountHoldings[], rows: readonly Position[], books: ReadonlyMap<string, StoredBook>, statuses: ReadonlyMap<string, NameStatus>,
-  fx: FxRates | null, base: string, snapshot: ValuationInput['snapshot']
-): void {
-  const day = dayOf((deps.now ?? (() => new Date()))().toISOString());
-  for (const account of holdings) {
-    const own = rows.filter((row) => row.accountId === account.accountId);
-    if (own.length === 0) continue;
-    const valuation = valuePositions({ positions: own, books, statuses, fx, base, ...(snapshot ? { snapshot } : {}) });
-    for (const basis of ['mid', 'liquidation'] as const) {
-      const total = basis === 'mid' ? valuation.marketValue : valuation.liquidation;
-      for (const subtotal of total.subtotals) {
-        deps.host.store.putValuationSnapshot({
-          accountId: account.accountId, day, basis, currency: subtotal.currency, cents: subtotal.cents,
-          namesPriced: valuation.kinds.priced, namesUnpriced: valuation.kinds.unpriced, unitsUnpriced: valuation.units.unpriced, fxAsOf: fx?.asOf ?? null
-        });
-      }
-    }
-  }
 }
 
 export async function itemPage(deps: PortfolioDeps, name: string, accountIds: readonly string[]): Promise<ItemPage> {

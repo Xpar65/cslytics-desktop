@@ -52,7 +52,7 @@ export class CsfloatTradeService {
       const obs = db.insertObservation({ accountId, surface: 'csfloat-trades', generation: before?.generation ?? 0, startedAt,
         finishedAt: this.context.now(), complete: !error, pagesWalked, ...(error ? { error } : { totalExpected: rows.size }) });
       // Never delete a trade on absence. Individual terminal sightings establish release.
-      if (!error) for (const trade of rows.values()) store.publishTrade(accountId,trade,obs);
+      if (!error) for (const trade of rows.values()) this.publish(store,accountId,trade,obs);
       if (!error && truncated.length) db.addEvent(accountId,'csfloat-trades-truncated',{ observationId: obs, states: truncated },this.context.now());
       return obs;
     });
@@ -112,7 +112,19 @@ export class CsfloatTradeService {
     const trade = result.kind === 'ok' && result.value.tradeId === tradeId && (result.value.sellerSteamId === before.remote_steam_id || result.value.buyerSteamId === before.remote_steam_id) ? result.value : null;
     const obs = db.insertObservation({ accountId, surface: 'csfloat-trade', scopeKind: 'item', scopeId: tradeId, generation: before.generation,
       startedAt, finishedAt: this.context.now(), complete: Boolean(trade), pagesWalked: 1, ...(trade ? {} : { error: 'CSFloat trade unavailable' }) });
-    if (trade) db.transaction(() => new CsfloatStore(db).publishTrade(accountId,trade,obs));
+    if (trade) db.transaction(() => this.publish(new CsfloatStore(db),accountId,trade,obs));
     return trade;
+  }
+
+  /**
+   * One trade a read showed, written only when it changed (CSF-79). An account with about 1,800 sales waiting out
+   * trade protection had every one of them rewritten on every walk, each republishing its listing and moving the
+   * order book's revision, so no page cursor of the account outlived a walk (measured 2026-11-20). An unchanged one
+   * still names this read, which a delivery and a host read as the last sighting. Isolated so a saboteur can
+   * rewrite every trade, or leave an unchanged one's read where it was.
+   */
+  protected publish(store: CsfloatStore, accountId: AccountId, trade: CsfloatTrade, observationId: number): void {
+    if (store.tradeUnchanged(accountId, trade)) store.sawTrade(accountId, trade.tradeId, observationId);
+    else store.publishTrade(accountId, trade, observationId);
   }
 }

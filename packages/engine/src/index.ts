@@ -58,8 +58,8 @@ export { DISCARD_SELL_LISTING_PRICE_CHANGE, PRICE_CHANGE_DISCARD_SENT, PRICE_DIS
   PRICE_CHANGE_LISTING_GONE, PRICE_CHANGE_LISTING_NOT_LIVE, PRICE_CHANGE_LISTING_OFF_MARKET, isNeitherPrice, isPriceAlreadyThere, isPriceMovedSinceAdmission, neitherPrice, priceAlreadyThere, strategyPriceMoved } from './kernel/listing-price.js';
 export { BuyOrderService, BUY_ORDER_CONFIRMATION_ROUNDS, BUY_ORDER_CONFIRMATION_WAIT_MS } from './surfaces/buy-orders.js';
 export type { BuyOrderCommandOptions, BuyOrderCreated } from './surfaces/buy-orders.js';
-export { TradeService, HISTORY_OVERLAP_MS, TRADE_HISTORY_PAGES_PER_WALK, TRADE_HISTORY_SURFACE, TRADE_OFFERS_SURFACE } from './surfaces/trades.js';
-export type { HistoryWalkOptions, TradeSyncResult } from './surfaces/trades.js';
+export { TradeService, CONFIRM_ON_PHONE, HISTORY_OVERLAP_MS, OFFER_RESPONSE_ACTIONS, OFFER_RESPONSE_COMMANDS, TRADE_HISTORY_PAGES_PER_WALK, TRADE_HISTORY_SURFACE, TRADE_OFFERS_SURFACE } from './surfaces/trades.js';
+export type { HistoryWalkOptions, OfferResponse, ResponseVerdict, TradeSyncResult } from './surfaces/trades.js';
 export { CsfloatAccountService, CSFLOAT_VENUE, CSFLOAT_STATUS_SURFACE, CSFLOAT_STANDING_SURFACE, credentialRefFor } from './surfaces/csfloat-account.js';
 export type { ConnectResult, MarketplaceStatus } from './surfaces/csfloat-account.js';
 export { CsfloatListingService, CSFLOAT_STALL_SURFACE, MAX_STALL_PAGES } from './surfaces/csfloat-listings.js';
@@ -119,10 +119,10 @@ export { ListingPlanner, MAX_GOAL_MUTATIONS } from './policy/listing-planner.js'
 export type { ListingStep, ListingGoalParams } from './policy/listing-planner.js';
 export { ConvergenceService } from './orchestrate/convergence.js';
 export {
-  ReadBroker, CSFLOAT_PASS_SURFACES, HINT_WINDOW_MS, IDLE_TICK_MS, NEED_PRIORITIES, NEED_STATES, NUDGES, SCOPE_STATES, SIGNAL_READS, SWEEP_EVERY_MS,
-  TRANSFER_INTERVALS_MS, TRANSPORT_OF, isGcSurface
+  ReadBroker, CSFLOAT_PASS_SURFACES, REFRESHABLE_SURFACES, HINT_WINDOW_MS, IDLE_TICK_MS, NEED_PRIORITIES, NEED_STATES, NUDGES, SCOPE_STATES, SIGNAL_READS, SWEEP_EVERY_MS,
+  TRANSFER_INTERVALS_MS, TRANSPORT_OF, WALK_TABLES, isGcSurface
 } from './orchestrate/reads.js';
-export type { Need, NeedPriority, NeedState, ReadOutcome, ReadServices, Reading, RefreshNotice, RefreshStatus, RefusalReason, ScopeState, ScopeStatus, WalkResult } from './orchestrate/reads.js';
+export type { Need, NeedPriority, NeedState, ReadOutcome, ReadServices, Reading, RefreshNotice, RefreshOptions, RefreshStatus, RefusalReason, ScopeState, ScopeStatus, WalkResult } from './orchestrate/reads.js';
 export { SettleService } from './orchestrate/settle.js';
 export type { SettleServices, Settling, WakeDrivers } from './orchestrate/settle.js';
 export { EngineSignals } from './kernel/signals.js';
@@ -135,7 +135,7 @@ export { CommandService, COMMAND_KINDS, commandHopId, GC_NOT_ANSWERING, GC_NOT_C
   SOLD_DURING_PRICE_CHANGE, SOLD_BEFORE_REACHED } from './orchestrate/command.js';
 export type { CommandKind, CommandHopParams, CommandMemberInput, CommandProgress, CommandRequest, CommandServices, SelectionCaptureRequest, SelectionSnapshot } from './orchestrate/command.js';
 export { MEMBER_HOP_JOINS, MEMBER_HOP_SQL, MEMBER_REASON_SQL, MEMBER_STATE_SQL, STEP_ACTION_SQL, STEP_REASON_SQL, STEP_STATE_SQL } from './db/member-state.js';
-export type { PageEnvelope, ScopedPageRequest } from './read/queries/paging.js';
+export type { PageDependency, PageEnvelope, PageRead, ScopedPageRequest } from './read/queries/paging.js';
 export type { InventoryPageRequest, GroupEnvelope, InventoryPageRow, InventoryGroupRow, InventoryPositionRow, InventoryPositionsRequest, PositionsEnvelope, StoragePageRow } from './read/queries/inventory.js';
 export type { HistoryPageRequest, HistoryPageRow, HistoryTimeRow, HistoryTimesPageRequest, OrderPageRow, ActivityPageRow, TradePageRow, LedgerPageRow } from './read/queries/records.js';
 export { pageHistoryTimes } from './read/queries/records.js';
@@ -146,7 +146,7 @@ export type { ListingTimesTally } from './db/listing-times.js';
 export { GROUP_SUMMARY_CAP } from './read/queries/inventory.js';
 export { pageListings, summariseListings, CSFLOAT_CURRENCY } from './read/queries/listings.js';
 export type { ListingVenue, ListingSort, ListingSortDirection, ListingFilter, ListingHolding, ListingPageRequest, ListingPageRow, ListingMoneyBucket, ListingStateBucket, ListingCoverageRow, ListingsSummary } from './read/queries/listings.js';
-export { bounded } from './read/queries/paging.js';
+export { PAGE_READS, bounded } from './read/queries/paging.js';
 export { pageCommandMembers, pageOpenWork } from './read/queries/work.js';
 export type { RetryCause, WorkRow, WorkPage } from './read/queries/work.js';
 export { FACT_KINDS, FACTS_PAGE_LIMIT, factsSince } from './read/queries/facts.js';
@@ -198,7 +198,7 @@ export { AssetEvidenceStore } from './db/asset-evidence.js';
 export type { CommunityEvidence, CsfloatEvidence } from './db/asset-evidence.js';
 export { pageTransfers } from './read/queries/records.js';
 export { pageTradeEntries, pageTradeItems, readTradeEntry, summariseTrades, TRADE_GROUP_LIMIT, TRADE_FLOWS, TRADE_LIST_PAGE_SIZE, TRADE_ORIGIN_CLASSES, TRADE_STAGES } from './read/queries/trades.js';
-export type { CsfloatCheck, TradeCsfloatLink, TradeEntry, TradeEntryRequest, TradeFlow, TradeFlowFilter, TradeIdentitySource, TradeItemGroup, TradeItemRow, TradeItemsRequest, TradeListRequest, TradeListRow, TradeOriginClass, TradeOriginKind, TradePhase, TradePreview, TradeSide, TradeStage, TradeSummary, TradeSummaryRequest, TradeTimelineRow, TradeTransferLink } from './read/queries/trades.js';
+export type { CsfloatCheck, TradeCsfloatLink, TradeEntry, TradeEntryRequest, TradeFlow, TradeFlowFilter, TradeIdentitySource, TradeItemGroup, TradeItemRow, TradeItemsRequest, TradeListRequest, TradeListRow, TradeOriginClass, TradeOriginKind, TradePhase, TradeRank, TradePreview, TradeSide, TradeStage, TradeSummary, TradeSummaryRequest, TradeTimelineRow, TradeOfferAnswer, TradeTransferLink } from './read/queries/trades.js';
 export { surfaceCoverage, historyCoverage, HISTORY_SURFACES } from './read/queries/coverage.js';
 export type { SurfaceCoverage, HistoryCoverageRow, HistorySurface } from './read/queries/coverage.js';
 export type { TransferPageRow } from './read/queries/records.js';

@@ -4,10 +4,10 @@ import { Thumbnail } from '../../components/ui.js';
 import { VenueMark } from '../../components/VenueMark.js';
 import { WorkPanel, type WorkTab } from './WorkPanel.js';
 import { WaitingPill } from './Waiting.js';
-import { WORK_STATE, destinationOf, plural, stateLabel, venuePhrase } from '../../lib/labels.js';
+import { WORK_STATE, destinationOf, isFinishedState, plural, stateLabel, venuePhrase } from '../../lib/labels.js';
 import { Outbox, type OutboxSend } from './outbox.js';
 import { useWaiting } from './use-waiting.js';
-import { isOpenWork, WAITING_STATES } from './work-busy.js';
+import { isInProgress, isOpenWork, WAITING_STATES } from './work-busy.js';
 import { acknowledgeSeen, browserSeenStore, readSeenFailures, unseenFailures, writeSeenFailures } from './work-seen.js';
 import type { CurrencyRef } from '../../lib/money.js';
 
@@ -58,6 +58,8 @@ export type WorkRow = {
   name: string;
   imageUrl: string | null;
   rarity: { id: string; name: string; colour: string } | null;
+  /** When Steam settles the trade the row's offer became, once accepted: the end of its reversal period (`reversibleUntil`). */
+  settlesAt?: string | null;
   /**
    * Not an engine row: a send this window has made and the engine has not answered yet
    * (`features/work/outbox.ts`). Its state is the window's, there is no command to stop, and a refusal is
@@ -265,7 +267,9 @@ export function WorkIndicator({ accountIds, accounts, onOpenListings }: {
     return () => { shared.panel.current = null; };
   }, [shared]);
 
-  const open = useMemo(() => rows.filter(isOpenWork), [rows]);
+  // In progress, not merely open: a CSFloat sale handed to its buyer is finished here, though the
+  // engine watches it until CSFloat verifies it (`isInProgress`).
+  const open = useMemo(() => rows.filter(isInProgress), [rows]);
   const failed = useMemo(
     () => unseenFailures(rows, acknowledged.current ?? new Set()),
     [rows, seenTick]
@@ -297,7 +301,7 @@ export function WorkIndicator({ accountIds, accounts, onOpenListings }: {
   }, [panelOpen, rows]);
 
   const holding = holdUntil > Date.now();
-  const settledRecently = rows.some((row) => row.memberState === 'COMPLETE');
+  const settledRecently = rows.some((row) => isFinishedState(row.memberState));
   // The most recently started member of any open command: the thing happening right now.
   const subject = open[0] ?? failed[0] ?? rows[0];
   const idle = !subject || (open.length === 0 && failed.length === 0 && !(holding && settledRecently));

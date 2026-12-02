@@ -14,6 +14,14 @@ export type { CredentialVault } from './vault.js';
 export { decodePriceSheet, decodeValveLzma, parseBinaryKeyValues, parsePriceSheet, readValveLzmaHeader, StoreSheetError } from './in-game-store-sheet.js';
 export type { KeyValuesLeaf, KeyValuesNode, ValveLzmaHeader } from './in-game-store-sheet.js';
 export * from './in-game-store-protocol.js';
+export * from './keychain-protocol.js';
+export { WebSessionCheckoutHost, readCheckoutForms } from './checkout-web.js';
+export type { CheckoutForm } from './checkout-web.js';
 export { STORE_PURCHASE_TYPE, SteamInGameStoreAdapter } from './in-game-store.js';
 export type { CheckoutHost, CheckoutRequest } from './in-game-store.js';
+export {
+  EMSG_CLIENT_MICROTXN_AUTH_REQUEST, EMSG_CLIENT_MICROTXN_AUTHORIZE, MICROTXN_AUTH_REQUEST_EVENT,
+  approvalUrl, encodeMicroTxnAuthorize, installMicroTxnHandler, parseMicroTxnAuthRequest, sendMicroTxnAuthorize
+} from './microtxn.js';
+export type { MicroTxnAuthRequest } from './microtxn.js';
 export { SteamPersonaAdapter, normaliseAvatarHash } from './persona.js';

@@ -510,8 +510,12 @@ export class EngineDatabase {
    * for a unit this account has not walked yet says nothing about ownership.
    */
   setStorageUnitLabel(accountId: string, casketId: string, label: string | null, observationId: number): void {
+    const before = this.storageUnit(accountId, casketId);
     this.statement(`UPDATE storage_unit SET label=?, label_obs=? WHERE account_id=? AND casket_id=?`).run(label, observationId, accountId, casketId);
-    this.touch(accountId, 'storage_unit');
+    // A unit's SO update names its label on every change of the unit, its count included: only a new name is a change
+    // a page shows, and the proof of an unchanged one (`label_obs`) moves no revision.
+    if (before && before.label !== label) this.touch(accountId, 'storage_unit');
+    else if (before) this.saw(accountId, 'storage_unit');
   }
 
   releaseSlot(accountId: string, actionId: string, consumed: boolean): void {
@@ -601,13 +605,17 @@ export class EngineDatabase {
       location_generation=COALESCE(?,location_generation),
       last_seen_obs=CASE WHEN ?='MISSING' THEN last_seen_obs ELSE ? END WHERE account_id=? AND local_id=?`)
       .run(location, casketId, obsId, obs.generation, location, obsId, accountId, localId);
-    this.touch(accountId, 'item');
+    // The row moved only when its place did: a `removed` for a row already `MISSING` names a newer
+    // proof of the same place, which no paged read shows.
+    if (item.location !== location || item.casket_id !== casketId) this.touch(accountId, 'item');
+    else this.saw(accountId, 'item');
   }
 
   /** Why a `MISSING` row ended, once evidence names it (holdings plan D8). Never overwrites a reason. */
   setEndReason(accountId: string, localId: string, reason: 'sold' | 'traded' | 'consumed' | 'unknown'): void {
-    this.statement(`UPDATE item SET end_reason=? WHERE account_id=? AND local_id=? AND location='MISSING' AND end_reason IS NULL`).run(reason, accountId, localId);
-    this.touch(accountId, 'item');
+    const ended = this.statement(`UPDATE item SET end_reason=? WHERE account_id=? AND local_id=? AND location='MISSING' AND end_reason IS NULL`).run(reason, accountId, localId);
+    // A trade history walk names the same receipt on every re-read of a trade in its reversal period.
+    if (Number(ended.changes) > 0) this.touch(accountId, 'item');
   }
 
   itemByLocalId(accountId: string, localId: string): ItemRow | undefined {
@@ -1143,11 +1151,48 @@ export class EngineDatabase {
    * calls it in the same transaction, and a keyset cursor cut under the old count is refused
    * (`read/queries/paging.ts`). There is no trigger: the engine is the sole writer, and
    * `tests/unit/revision-sites.test.ts` holds every write site to this call.
+   *
+   * Only for rows that changed: a walk that read a row as the record already states it moves no
+   * revision and says so with `saw` instead (every walk used to bump every
+   * surface it wrote, so no cursor of a busy account outlived a walk). `rows` is how many rows the
+   * call stands for, which the change notice reports (`changes`); the revision moves by one a call.
    */
-  touch(accountId: string, surface: string): void {
+  touch(accountId: string, surface: string, rows = 1): void {
     this.statement(`INSERT INTO surface_state(account_id, surface, scope_id, revision) VALUES (?, ?, '', 1)
       ON CONFLICT(account_id, surface, scope_id) DO UPDATE SET revision=revision+1`).run(accountId, surface);
+    let counts = this.changeCounts.get(accountId);
+    if (!counts) { counts = new Map(); this.changeCounts.set(accountId, counts); }
+    counts.set(surface, (counts.get(surface) ?? 0) + rows);
   }
+
+  /**
+   * Rows of each of the account's paged tables counted by `touch` since this record opened, by
+   * surface: what the broker compares across walks to say how many rows a walk changed
+   * (`ReadBroker` `changedRows`). Memory only and only ever growing, so a reader compares two
+   * readings; a count whose transaction rolled back stays counted, which can only make a walk look
+   * busier than it was, never quieter.
+   */
+  changes(accountId: string): ReadonlyMap<string, number> {
+    return new Map(this.changeCounts.get(accountId) ?? []);
+  }
+  private readonly changeCounts = new Map<string, Map<string, number>>();
+
+  /**
+   * A walk read rows of a paged surface again without changing them, and moved only the marks that
+   * say which read last showed them (`last_seen_obs`, `observation_id`, `location_obs`). No revision
+   * moves, so a cursor stays good; the count is what keeps `queryPage`'s kept walk from serving
+   * those marks from before the read (`sightings`). Memory only, like the kept walks it guards.
+   */
+  saw(accountId: string, surface: string): void {
+    const key = `${accountId}\u0000${surface}`;
+    this.sightingCounts.set(key, (this.sightingCounts.get(key) ?? 0) + 1);
+  }
+
+  /** The `saw` counts of these accounts and surfaces, as one comparable value. */
+  sightings(accounts: readonly string[], surfaces: readonly string[]): string {
+    return accounts.flatMap((accountId) => surfaces.map((surface) => this.sightingCounts.get(`${accountId}\u0000${surface}`) ?? 0)).join(',');
+  }
+  private readonly sightingCounts = new Map<string, number>();
 
   /**
    * The duplicate-protection switch (consolidation plan D13): this desktop's preference, handed in
@@ -1162,10 +1207,14 @@ export class EngineDatabase {
     this.protection = { preventDuplicates: enabled, version: this.protection.version + 1 };
   }
 
-  /** Every surface written at least once for the accounts, with its count: what a cursor is bound to. */
-  revisionMarks(accounts: readonly string[]): Array<{ account_id: string; surface: string; revision: number }> {
-    return this.statement(`SELECT account_id, surface, revision FROM surface_state WHERE account_id IN (${accounts.map(() => '?').join(',')}) AND revision>0
-      ORDER BY account_id, surface`).all(...accounts) as Array<{ account_id: string; surface: string; revision: number }>;
+  /**
+   * Every surface written at least once for the accounts, with its count: what a cursor is bound to.
+   * With `surfaces`, only those: a read is bound to the surfaces its statement reads (`queryPage`).
+   */
+  revisionMarks(accounts: readonly string[], surfaces?: readonly string[]): Array<{ account_id: string; surface: string; revision: number }> {
+    const only = surfaces === undefined ? '' : ` AND surface IN (${surfaces.map(() => '?').join(',') || "''"})`;
+    return this.statement(`SELECT account_id, surface, revision FROM surface_state WHERE account_id IN (${accounts.map(() => '?').join(',')}) AND revision>0${only}
+      ORDER BY account_id, surface`).all(...accounts, ...(surfaces ?? [])) as Array<{ account_id: string; surface: string; revision: number }>;
   }
 
   /**

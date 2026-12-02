@@ -919,7 +919,7 @@ export class MarketService {
         }
       }
     }
-    new HoldingsStore(database).releaseSettledListingReservations(accountId);
+    this.releaseSettledReservations(accountId);
     reconcileDivergence(this.context, accountId);
     this.orders.decideOrders(accountId, this.orders.classifyOrders(accountId, observationId));
     // After the orders are graded: a price change on a listing that left the book is decided by how it left.
@@ -1162,7 +1162,7 @@ export class MarketService {
     bucket(confirmations, 'PENDING_CONFIRMATION');
     this.observeListings(accountId, observationId, [...buckets.values()]);
 
-    const store = new OrderStore(database);
+    const store = this.orderStore();
     const purchasedBefore = new Map(store.steamBuyOrders(accountId).map((row) => [row.venue_order_id!, row.filled]));
     const filled: string[] = [];
     for (const order of buyOrders) {
@@ -1215,8 +1215,7 @@ export class MarketService {
   }
 
   protected observeListings(accountId: AccountId, observationId: number, seen: readonly SeenSteamListing[]): void {
-    const store = new OrderStore(this.context.database);
-    const contradicted = store.observeSteamListings(accountId, observationId, seen, this.context.now(), this.walkTimes(accountId, observationId), this.priceAnswerGuardMs());
+    const contradicted = this.orderStore().observeSteamListings(accountId, observationId, seen, this.context.now(), this.walkTimes(accountId, observationId), this.priceAnswerGuardMs());
     for (const contradiction of contradicted) {
       if (!this.ownLaterChangeExplains(accountId, contradiction)) this.priceAnswerContradicted(accountId, contradiction, observationId);
     }
@@ -1263,6 +1262,22 @@ export class MarketService {
     this.context.database.addEvent(accountId, PRICE_ANSWER_CONTRADICTED, {
       venue: 'steam', listingId: contradiction.listingId, statedCents: contradiction.statedCents, observedCents: contradiction.observedCents, observationId
     }, this.context.now());
+  }
+
+  /**
+   * Hands back the units held for listings that have settled either way (`HoldingsStore`), after every settle of the
+   * market. Isolated so a saboteur can count a release that released nothing.
+   */
+  protected releaseSettledReservations(accountId: AccountId): void {
+    new HoldingsStore(this.context.database).releaseSettledListingReservations(accountId);
+  }
+
+  /**
+   * The store a complete market walk writes the book through (`OrderStore.observeSteamListings`,
+   * `observeSteamBuyOrders`). Isolated so a saboteur's store can restate every order of every walk.
+   */
+  protected orderStore(): OrderStore {
+    return new OrderStore(this.context.database);
   }
 
   /**

@@ -156,10 +156,14 @@ export const COMMAND_ACCESS = {
   'buyOrder.cancel': 'open',
   'buyOrder.continue': 'open',
   'buyOrders.syncStatuses': 'open',
+  // Answering an offer a person received carries no price.
+  'tradeOffer.respond': 'open',
   'buyOrders.read': 'open',
   'buyOrders.refresh': 'open',
   'portfolio.read': 'open',
   'steam.orderBook': 'market.steam',
+  // CSFloat's market with the person's own key, on the Items page, which is the wall's page.
+  'csfloat.market': 'market.steam',
   'session.status': 'open',
   'session.connect': 'open',
   'session.signOut': 'open',
@@ -194,10 +198,12 @@ export const COMMAND_ACCESS = {
   'item.watch': 'market.steam',
   'item.history': 'market.steam',
   'item.curve': { byVenue: { steam: 'curves.steam', csfloat: 'curves.csfloat' } },
+  'item.csfloat': 'market.steam',
   'item.variants': 'open',
   'engine.status': 'open',
   'engine.connect': 'open',
   'engine.disconnect': 'open',
+  'engine.forget': 'open',
   'engine.pages': 'open',
   'engine.showPage': 'open',
   'engine.hidePage': 'open'

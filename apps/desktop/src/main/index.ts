@@ -9,9 +9,13 @@ import { FEATURE_STEAM_CURVES, FEATURE_STEAM_PRICES, accessRefusal, hasFeature, 
 import { holdForGrant } from './market-data/grant.js';
 import { MarketDataHost, SYSTEM_CLOCK } from './market-data/host.js';
 import { AccountBooks } from './market-data/account-books.js';
+import { CsfloatMarket, paintIndexOf, withConversions } from './market-data/csfloat-market.js';
 import { marketFetch, memberFetch } from './market-data/fetch.js';
 import { PricesRefresher } from './market-data/prices.js';
-import { inventoryPriceOrder, itemCurve, itemHistory, itemPage, itemVariants, itemWatch, portfolioValuation } from './market-data/portfolio.js';
+import {
+  inventoryPriceOrder, itemCurve, itemHistory, itemPage, itemVariants, itemWatch, portfolioHistory, portfolioValuation, recordValuation
+} from './market-data/portfolio.js';
+import { ValuationRecorder } from './market-data/recorder.js';
 import { ImageCache } from './images/cache.js';
 import { imageFetch } from './images/fetch.js';
 import { ElectronCredentialVault } from './credential-vault.js';
@@ -20,7 +24,7 @@ import { trustInterceptedHostsUnpackaged } from './unpackaged-certificates.js';
 import { createEngineSide, type EngineSide } from './engine/engine-side.js';
 import { LocalRuntimeTransport } from './engine/local-runtime.js';
 import { HostPageView } from './engine/host-page-view.js';
-import { CHANGE_CHANNEL, ENGINE_HOST_SURFACE, engineCommandSchema, type ChangeNotification, type EngineCommand, type EngineConnection, type HostPage } from '../shared/api.js';
+import { CHANGE_CHANNEL, ENGINE_HOST_SURFACE, baseCurrencyOf, engineCommandSchema, type ChangeNotification, type EngineCommand, type EngineConnection, type HostPage } from '../shared/api.js';
 import { catalogueFetch, csfloatSchemaFetch } from './catalogue/fetch.js';
 import { CatalogueMediator } from './catalogue/mediator.js';
 import { HoldingCounts, type GroupPage } from './catalogue/holding-counts.js';
@@ -237,7 +241,26 @@ if (!acquiredLock) {
       now: () => new Date(),
       ...(market.oracle ? { seeded: (accountId: string, name: string) => market.seededAccountBook(accountId, name) } : {})
     });
-    const marketDeps = { host: market, catalogue, settings: () => settings.current(), invoke: invokeRuntime, accountBooks };
+    const marketDeps = {
+      host: market, catalogue, settings: () => settings.current(), invoke: invokeRuntime, accountBooks,
+      log: (message: string, detail?: unknown) => console.warn(message, detail ?? '')
+    };
+    // What each account is worth, recorded once an hour whether or not the Portfolio is open
+    // (valuation history plan D7): from the engine's record and the price cache alone. It runs only
+    // while main would answer `portfolio.valuation` itself, so the stop switch and the sign-in wall
+    // hold for it as they do for the page, asked here exactly as the command path below asks them.
+    const recorder = new ValuationRecorder({
+      record: (now) => recordValuation(marketDeps, now),
+      permitted: () => {
+        if (decide(policy.current(), DESKTOP_VERSION, 'portfolio.valuation').refused) return false;
+        return accessRefusal({ type: 'portfolio.valuation', accountIds: [] }, cslytics.status()) === null;
+      },
+      clock: SYSTEM_CLOCK,
+      log: (message, detail) => console.warn(message, detail ?? '')
+    });
+    valuationRecorder = recorder;
+    // After the stored sign-in has been read, as the price snapshot starts, so the first pass sees the grant.
+    void cslyticsReady.then(() => recorder.start());
     // What is applied to a holding: named by the catalogue, then priced from the snapshot already in
     // the cache, with what the stickers and the charm add to the item (`priceAccessories`). The
     // snapshot prices nothing without its feature in the grant, so signed out these are names alone.
@@ -247,6 +270,14 @@ if (!acquiredLock) {
       settings: () => settings.current()
     };
     const applied = (held: HoldingAccessories[]): NamedHoldingAccessories[] => priceAccessories(appliedPricing, catalogue.nameAccessories(held));
+    // CSFloat's market for the Items page, read with the account's own key through the runtime, or a
+    // journey's seed when the profile carries one. Held in memory per name; never written anywhere.
+    const csfloatMarket = new CsfloatMarket({
+      invoke: invokeRuntime,
+      now: () => new Date(),
+      paintIndex: (name) => paintIndexOf(catalogue.variantsOf(name), name),
+      seeded: market.seededCsfloat
+    });
     // CSFloat's own catalogue, which says why an item cannot go there (`csfloat-kinds.ts`): read at
     // start, then asked hourly and fetched once the copy held is four hours old. A failure keeps
     // the last copy; with none, rows carry no answer and the window says only what the read said.
@@ -370,6 +401,8 @@ if (!acquiredLock) {
         reconnected();
         return status;
       }
+      // The engine driven does not change: only the saved host and its token go.
+      if (command.type === 'engine.forget') return engine.forget();
       if (command.type === 'engine.pages') {
         hostPages = null;
         return pagesOfHost();
@@ -416,12 +449,16 @@ if (!acquiredLock) {
       if (command.type === 'portfolio.valuation') return portfolioValuation(marketDeps, command.accountIds);
       if (command.type === 'market.status') return market.status();
       if (command.type === 'market.fx') return market.store.latestFx() ?? null;
-      if (command.type === 'portfolio.history') return market.store.valuationSnapshots(command.accountIds);
+      if (command.type === 'portfolio.history') return portfolioHistory(marketDeps, command.accountIds, command.range);
       if (command.type === 'item.page') return itemPage(marketDeps, command.name, command.accountIds);
       if (command.type === 'item.watch') return itemWatch(marketDeps, command.name, command.accountId);
       if (command.type === 'item.history') return itemHistory(marketDeps, command.name);
       if (command.type === 'item.curve') return itemCurve(marketDeps, command.name, command.venue ?? 'steam');
       if (command.type === 'item.variants') return itemVariants(marketDeps, command.name, command.accountIds);
+      if (command.type === 'item.csfloat') {
+        if (command.part === 'sales') return csfloatMarket.sales(command.accountId, command.name);
+        return withConversions(await csfloatMarket.book(command.accountId, command.name), baseCurrencyOf(settings.current()), market.store.latestFx() ?? null);
+      }
       if (command.type === 'portfolio.read') {
         // The base currency defaults to the first account's wallet, pinned the first time one is
         // observed (portfolio and pricing plan D9). Pinned once: a base already set, or chosen,
@@ -443,10 +480,18 @@ if (!acquiredLock) {
         // purge rolled back.
         const outcome = await engine.restartWithPurge({ accountId: command.accountId, mode });
         holdingCounts.forget(command.accountId);
-        // Its preferences are data about it on this computer too. Reset keeps them.
+        // Its preferences are data about it on this computer too, and so is what it was worth over
+        // time (valuation history plan D5). Reset keeps them.
         if (outcome.ok && mode === 'remove') {
           try { settings.forgetAccount(command.accountId); } catch (error) { console.warn('Could not forget the removed account\'s settings', error); }
           try { notificationsState.forgetAccount(command.accountId); } catch (error) { console.warn('Could not forget the removed account\'s notifications watermark', error); }
+          try { market.store.forgetValuation(command.accountId); } catch (error) { console.warn('Could not forget the removed account\'s valuation history', error); }
+          // A recorder pass already in the air read the account before it went, and may write its
+          // point after the line above: once no pass is in the air, forget it once more. The engine
+          // no longer lists the account, so no later pass writes one.
+          void recorder.idle().then(() => {
+            try { market.store.forgetValuation(command.accountId); } catch (error) { console.warn('Could not forget the removed account\'s valuation history', error); }
+          });
         }
         return outcome;
       }
@@ -711,6 +756,9 @@ if (!acquiredLock) {
     marketHost = null;
     pricesRefresher?.stop();
     pricesRefresher = null;
+    // The recorder writes into the store, so it stops before the store closes.
+    valuationRecorder?.stop();
+    valuationRecorder = null;
     if (market) void market.stop().catch(() => undefined);
     if (shuttingDownRuntime) return;
     const side = engineSide;
@@ -922,6 +970,8 @@ function notifyCatalogueChanged(): void {
 let marketHost: MarketDataHost | null = null;
 /** The hourly ask for CSlytics's snapshot, beside it: stopped on quit, woken by a changed grant. */
 let pricesRefresher: PricesRefresher | null = null;
+/** The hourly valuation record, beside them: stopped on quit, before the store it writes closes. */
+let valuationRecorder: ValuationRecorder | null = null;
 let marketNotice: ReturnType<typeof setTimeout> | null = null;
 
 /**

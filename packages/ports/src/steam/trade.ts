@@ -127,8 +127,12 @@ export interface SteamTradePort {
   getHoldDurations(accountId: AccountId, partnerSteamId64: string, token: string): Promise<HoldDurations>;
   getTradeInventoryPage(accountId: AccountId, cursor?: string): Promise<TradeInventoryPage>;
   sendOffer(accountId: AccountId, request: SendOfferRequest): Promise<MutationOutcome>;
+  /** The recipient takes an active offer. `partnerSteamId64` is the sender. */
   acceptOffer(accountId: AccountId, offerId: string, partnerSteamId64: string): Promise<MutationOutcome>;
+  /** The sender withdraws an offer it made. */
   cancelOffer(accountId: AccountId, offerId: string): Promise<MutationOutcome>;
+  /** The recipient turns an active offer down. Not `cancelOffer`: Steam ends the two differently (6 and 7). */
+  declineOffer(accountId: AccountId, offerId: string): Promise<MutationOutcome>;
   getTradeOffersPage(accountId: AccountId, cursor?: number): Promise<TradeOffersPage>;
   getTradeHistoryPage(accountId: AccountId, cursor: TradeHistoryCursor): Promise<TradeHistoryPage>;
 }

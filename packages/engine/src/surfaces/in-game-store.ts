@@ -372,7 +372,7 @@ export class InGameStoreService {
         return false;
       default:
         this.context.database.transaction(() => {
-          this.work.failHop(approve, outcome.kind === 'declined' ? 'The checkout was declined' : 'The checkout was closed before approval', now);
+          this.work.failHop(approve, outcome.kind === 'declined' ? outcome.reason ?? 'The checkout was declined' : 'The checkout was closed before approval', now);
           this.hop(purchase, 'STORE_CANCEL');
         });
         return true;

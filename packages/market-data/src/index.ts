@@ -9,7 +9,7 @@ export { STEAM_CURRENCIES, STEAM_CURRENCY_CODES, currencyByCode, currencyById, f
 export {
   MARKET_SCHEMA_VERSION, MarketDataStore, MarketSchemaNewerError, dayOf,
   type DailyTop, type NameStatus, type NameStatusKind, type StoredBook, type StoredCurve, type StoredFx, type StoredHistory, type StoredPrice,
-  type StoredPriceSnapshot, type ValuationSnapshotRow
+  type StoredPriceSnapshot
 } from './store.js';
 export {
   CSLYTICS_HOST, FX_RATES_URL, HttpMarketDataSource, MEMBER_BASE, OracleMarketDataSource, OracleMarketWorld, STEAM_MARKET_HOST, STEAM_PRICES_URL,
@@ -21,5 +21,9 @@ export { DEFAULT_SCHEDULER_OPTIONS, MarketDataScheduler, type FillEntry, type Sc
 export {
   addSums, convert, liquidation, sumInBase, unitPrice, valuePositions,
   type BaseSum, type CategoryShare, type Converted, type CurrencySubtotal, type CurvesPriced, type Figure, type Money, type Position, type PricedPosition,
-  type UnpricedPosition, type UnpricedReason, type Valuation, type ValuationInput, type ValuationTotal, type ValuedPosition
+  type UnpricedPosition, type UnpricedReason, type Valuation, type ValuationInput, type ValuationPart, type ValuationSeries, type ValuationTotal, type ValuedPosition
 } from './valuation.js';
+export {
+  BOOK_MAX_AGE_MS, HISTORY_RANGES, HOURLY_WINDOW_DAYS, grainOf, hourOf, pointOf, pointRefusal, rangeStart, valuationSeries,
+  type HistoryRange, type PointPart, type PointRefusal, type PointSeries, type ValuationHistory, type ValuationHistoryPoint, type ValuationPoint, type WalletPart
+} from './history.js';

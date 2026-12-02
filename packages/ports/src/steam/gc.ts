@@ -123,6 +123,12 @@ export type TerminalRead = {
 };
 
 /**
+ * Where a charm hangs on its weapon, in the weapon's own coordinates. The Game Coordinator stores
+ * the three numbers as sent, in attributes 300 to 302.
+ */
+export type KeychainOffset = { x: number; y: number; z: number };
+
+/**
  * Whether the CS2 Game Coordinator is reachable for one account, and why not when it is not.
  *
  * A GC session is *exclusive per account*: Steam lets exactly one client at a time be the one
@@ -207,6 +213,41 @@ export interface SteamGcPort {
    * `cslytics-app-docs/plans/storage-unit-rename-plan.md`.
    */
   nameItem(accountId: AccountId, itemId: AssetId, name: string, nameTagId?: AssetId | null): Promise<MutationOutcome>;
+
+  // --- Charms --------------------------------------------------------------------------------
+  //
+  // A charm goes on and comes off through one GC message, and both ways the weapon comes back
+  // under a NEW asset id: the old holding ends and another begins. What each call sends and what
+  // the Game Coordinator answered live is in the corpus (`cs2-gc.keychain.apply`,
+  // `cs2-gc.keychain.remove`, `cs2-gc.item.use-item`); what this app decided is in
+  // `cslytics-app-docs/steam/charms.md`.
+
+  /**
+   * How many charm detachments the account holds, as the session's object cache last said. Zero
+   * when the cache holds no counter: an account that never had a charge has none. Local state,
+   * never a network call.
+   */
+  getKeychainCharges(accountId: AccountId): Promise<{ charges: number; generation: number }>;
+  /**
+   * Attaches the loose charm `charmId` to the loose weapon `itemId` at `offset`. The charm item is
+   * consumed and the weapon is reissued under a new id carrying the charm. `SUBMITTED` names the
+   * new id in `raw.itemIds`; the charm on the weapon is proven only by a later observation. The
+   * Game Coordinator answers a request it will not take with silence, so a refusal and a lost
+   * reply are both `AMBIGUOUS`.
+   */
+  applyKeychain(accountId: AccountId, charmId: AssetId, itemId: AssetId, offset: KeychainOffset): Promise<MutationOutcome>;
+  /**
+   * Detaches the charm from the weapon `itemId`, spending one detachment charge. The weapon's id
+   * ends; the charm and the weapon come back as two new items, named in that order in
+   * `raw.itemIds`. It cannot be retried safely: a lost reply leaves the charge already spent.
+   */
+  removeKeychain(accountId: AccountId, itemId: AssetId): Promise<MutationOutcome>;
+  /**
+   * Uses an item that is consumed by being used. The one such item this app sends is a Charm
+   * Detachment Pack, which becomes detachment charges. `SUBMITTED` means the item's object was
+   * destroyed; what the use granted is proven by a later read.
+   */
+  useItem(accountId: AccountId, itemId: AssetId): Promise<MutationOutcome>;
 
   /** Drops this account's GC session without discarding its event queue or generation. */
   disconnect(accountId: AccountId): void;

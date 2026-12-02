@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useCallback, useState } from 'react';
 import type { PageEnvelope } from '@cslytics/engine';
+import type { TilePress } from '../../lib/tile-press.js';
 import { PagedGrid, TILE_HEIGHT } from '../../components/PagedGrid.js';
 import { ItemTile, TileAccountBadge, TileBadge, TileBusy, TileWear, stopTilePress } from '../../components/ItemTile.js';
 import { IconButton } from '../../components/ui.js';
@@ -30,7 +31,7 @@ const LISTING_TILE_MIN_WIDTH = 164;
  * The pencil is there only where the venue can change a price and this listing is one it will
  * change (`repriceBlocked`); it stages the listing in the listing workspace rather than editing in
  * place, because that is where a figure is read through the venue's fees before anything is sent.
- * The trash asks before it delists. Clicking anywhere else makes the tile the inspector's subject.
+ * The trash asks before it delists.
  *
  * Steam takes one price change per listing every five minutes. While that runs the pencil's place
  * holds a clock and the time left (`TileReprice`), which stages the listing just the same, and the
@@ -40,31 +41,50 @@ const LISTING_TILE_MIN_WIDTH = 164;
  *
  * The footer is one line whatever it holds, and the tile's height is pinned to it here and in
  * `app.css` (`.tile[data-footer]`), so the countdown is sized to the buttons it stands among.
+ *
+ * Anywhere else on the tile selects it the way Inventory's tiles do (`pressKeys`): a press selects
+ * that listing alone and opens it in the inspector, Ctrl or the tile's check adds or removes it,
+ * and Shift selects the range within the loaded rows. Escape lets the whole selection go.
  */
-export function ListingTiles({ load, onRows, subject, onSubject, onReprice, delisting, busyKeys, accounts, multiAccount, emptyTitle, emptyHint }: {
+export function ListingTiles({ load, onRows, selection, onPress, subject, onClear, onReprice, delisting, busyKeys, accounts, multiAccount, header, emptyTitle, emptyHint }: {
   load: (cursor?: string) => Promise<PageEnvelope<NamedListing>>;
   /** Every loaded row, each time the grid reads: a walk replaces the rows the inspector copied from. */
-  onRows: (rows: NamedListing[]) => void;
-  subject: NamedListing | null;
-  onSubject: (row: NamedListing | null) => void;
+  onRows: (rows: NamedListing[], read: { complete: boolean }) => void;
+  /** The keys of the selected listings (`listingKey`). */
+  selection: ReadonlySet<string>;
+  /** A press on a tile, with the loaded rows in their order on screen, for a Shift range. */
+  onPress: (row: NamedListing, loaded: readonly NamedListing[], press: TilePress) => void;
+  /** The key of the listing the inspector opens first. */
+  subject: string | null;
+  onClear: () => void;
   onReprice: (row: NamedListing) => void;
   delisting: Delisting;
   /** `accountId:localId` for every item some open command names. Its controls are withheld. */
   busyKeys: ReadonlySet<string>;
   accounts: ReadonlyArray<{ id: string; name: string; avatarRef?: string | null }>;
   multiAccount: boolean;
+  /** Shown on the right of the count strip above the grid. */
+  header?: React.ReactNode | undefined;
   emptyTitle: string;
   emptyHint: string;
 }): React.JSX.Element {
+  const [loaded, setLoaded] = useState<NamedListing[]>([]);
   const accountOf = (id: string): { name: string; photo: string | null | undefined } => {
     const account = accounts.find((entry) => entry.id === id);
     return { name: account?.name ?? id, photo: account?.avatarRef };
   };
-  const subjectKey = subject ? listingKey(subject) : null;
+  const followRows = useCallback((rows: NamedListing[], read: { complete: boolean }) => {
+    setLoaded(rows);
+    onRows(rows, read);
+  }, [onRows]);
+  const press = (row: NamedListing, event: React.MouseEvent | React.KeyboardEvent, check: boolean): void => {
+    onPress(row, loaded, { toggle: check || event.ctrlKey || event.metaKey, range: event.shiftKey });
+  };
 
   return <PagedGrid<NamedListing>
     load={load}
-    onRows={onRows}
+    onRows={followRows}
+    header={header}
     rowKey={listingKey}
     tileHeight={LISTING_TILE_HEIGHT}
     tileMinWidth={LISTING_TILE_MIN_WIDTH}
@@ -72,7 +92,8 @@ export function ListingTiles({ load, onRows, subject, onSubject, onReprice, deli
     emptyHint={emptyHint}
     render={(row, index) => {
       const name = listingTitle(row);
-      const focused = subjectKey === listingKey(row);
+      const key = listingKey(row);
+      const focused = subject === key;
       const busy = itemIsBusy(busyKeys, row);
       const shown = listingState(row.venue, row.state);
       const phase = delisting.phase(row);
@@ -85,13 +106,14 @@ export function ListingTiles({ load, onRows, subject, onSubject, onReprice, deli
           name={name}
           imageUrl={row.imageUrl}
           rarity={row.rarity}
-          selected={focused}
+          selected={selection.has(key)}
           focused={focused}
           tabbable={focused || (subject === null && index === 0)}
           busy={busy}
           unresolved={row.unresolved}
-          onActivate={() => onSubject(focused ? null : row)}
-          onDismiss={() => onSubject(null)}
+          onActivate={(event) => press(row, event, false)}
+          onCheck={(event) => press(row, event, true)}
+          onDismiss={onClear}
           accessories={row.accessories}
           badges={<>
             {row.awaitingConfirmation === 1

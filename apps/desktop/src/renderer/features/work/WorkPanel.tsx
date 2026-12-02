@@ -4,17 +4,21 @@ import { Badge, Button, Drawer, Empty, ProgressBar, Segmented, Thumbnail } from 
 import { Icon } from '../../components/Icon.js';
 import { VenueMark } from '../../components/VenueMark.js';
 import { WaitingList } from './Waiting.js';
-import { isOpenWork, useOutbox, useWorkRefresh, type WorkRow } from './WorkIndicator.js';
-import { isHeldForCooldown, isWaitingPriceChange } from './work-busy.js';
+import { useOutbox, useWorkRefresh, type WorkRow } from './WorkIndicator.js';
+import { isHeldForCooldown, isInProgress, isWaitingPriceChange } from './work-busy.js';
 import type { WaitingState } from './use-waiting.js';
-import { DESTINATION, VENUE_NAME, chainFor, commandCounts, commandHeadline, currentHop, destinationOf, failureReason, formatRelative, inventoryWaitPhrase, plural, priceChangeDeadlinePhrase, retryPhrase, stopOffer, tallyCommand, workFigure, workStateLabel, type Destination } from '../../lib/labels.js';
+import { DESTINATION, VENUE_NAME, chainFor, commandCounts, commandHeadline, currentHop, destinationOf, failureReason, formatDateTime, formatRelative, inventoryWaitPhrase, isFinishedState, plural, priceChangeDeadlinePhrase, retryPhrase, reversibleUntil, stopOffer, tallyCommand, workFigure, workStateLabel, type Destination } from '../../lib/labels.js';
 import { useNow } from '../../lib/clock.js';
+import { StageIcon } from '../trades/StageIcon.js';
 
 /** Which half of the drawer is showing. The app's work, or the person's. */
 export type WorkTab = 'work' | 'waiting';
 
-/** Work of one hop with nothing for Stop to halt: a bare action's kind, or a confirmation that follows work already sent. */
-const COMMANDLESS: ReadonlySet<string> = new Set(['DELIST', 'BUY_ORDER_CREATE', 'BUY_ORDER_CANCEL', 'CONFIRM']);
+/**
+ * Work of one hop with nothing for Stop to halt: a bare action's kind, a confirmation that follows
+ * work already sent, or a person's answer to an offer they received, which goes out when pressed.
+ */
+const COMMANDLESS: ReadonlySet<string> = new Set(['DELIST', 'BUY_ORDER_CREATE', 'BUY_ORDER_CANCEL', 'CONFIRM', 'TRADE_OFFER_ACCEPT', 'TRADE_OFFER_DECLINE']);
 
 /**
  * Everything queued, in flight and waiting to be observed — and, beside it, everything waiting
@@ -36,6 +40,12 @@ const COMMANDLESS: ReadonlySet<string> = new Set(['DELIST', 'BUY_ORDER_CREATE', 
  * Every state is shown in observation-honest words (`WORK_STATE`). The one that matters is
  * *Sent, waiting for Steam to show it*: it is the state a less careful panel would call "Done",
  * and calling it that is precisely the claim rule 1 forbids.
+ *
+ * **A sale handed to its buyer reads finished.** Once a complete offers walk shows the offer with a
+ * CSFloat buyer, or accepted, nothing is left for this app to do; it is green, counted done, and
+ * not in progress (`HANDED_OVER_STATES`). Any finished row whose trade Steam can still reverse
+ * carries Steam's reversal mark and the date it ends. A transfer between owned accounts is in
+ * progress until both inventories show it, because the accepting account is this app's too.
  *
  * **A listing, a reprice and a delist say which marketplace.** "Listing 3 items" was the whole
  * sentence while there was one marketplace; with two it leaves out the half a person checks first,
@@ -139,7 +149,7 @@ export function WorkPanel({ open, tab, onTab, onClose, rows, waiting, accountIds
       value={tab}
       onChange={onTab}
       options={[
-        { id: 'work' as const, label: 'In progress', icon: 'activity', count: rows.filter(isOpenWork).length },
+        { id: 'work' as const, label: 'In progress', icon: 'activity', count: rows.filter(isInProgress).length },
         { id: 'waiting' as const, label: 'Waiting on you', icon: 'smartphone', count: waiting.rows.length }
       ]}
     />
@@ -221,6 +231,9 @@ export function WorkPanel({ open, tab, onTab, onClose, rows, waiting, accountIds
               // being listed reads as "retrieve, then list" rather than jumping to the end.
               const hops = chainFor(member);
               const current = currentHop(member, hops);
+              // Finished, and Steam can still reverse the trade it made: Steam's own mark on the
+              // badge, and until when.
+              const reversible = reversibleUntil(member);
               return (
                 <div className="work-row" key={`${commandId}:${member.memberId}`} data-state={member.memberState} data-outbox={member.outbox}>
                   <Thumbnail url={member.imageUrl} name={member.name} size={32} />
@@ -239,7 +252,7 @@ export function WorkPanel({ open, tab, onTab, onClose, rows, waiting, accountIds
                     ) : (
                       <span className="work-row-meta quiet">
                         {/* A confirmed row says what happened, not what was under way: "Stored · into Storage Unit 1". */}
-                        {member.memberState === 'COMPLETE' ? hop.done ?? hop.verb : hop.verb}<Venue of={hop} />
+                        {isFinishedState(member.memberState) ? hop.done ?? hop.verb : hop.verb}<Venue of={hop} />
                         {unitName(member) ? <> · into {unitName(member)}</> : null}
                         {/* Which figure it is, in the currency it is in, or nothing (`workFigure`). */}
                         {figure ? <> · <span data-testid="work-row-price">{figure}</span></> : null}
@@ -266,11 +279,14 @@ export function WorkPanel({ open, tab, onTab, onClose, rows, waiting, accountIds
                       // again on its schedule; the person sees when, and which try it will be,
                       // rather than a wait with no end.
                       <span className="work-row-meta caption" data-tone="warn">{retryPhrase(member, venue, now)}</span>
+                    ) : reversible ? (
+                      <span className="work-row-meta caption quiet" title="Steam can still reverse this trade until then">Reversible until {formatDateTime(reversible)}</span>
                     ) : member.attempt !== null && member.attempt > 1 ? (
                       <span className="work-row-meta caption quiet">attempt {member.attempt} of {member.attemptLimit}</span>
                     ) : null}
                   </span>
-                  <Badge tone={state.tone === 'positive' ? 'positive' : state.tone === 'negative' ? 'negative' : state.tone === 'warn' ? 'warn' : 'quiet'} icon={state.icon}>
+                  <Badge tone={state.tone === 'positive' ? 'positive' : state.tone === 'negative' ? 'negative' : state.tone === 'warn' ? 'warn' : 'quiet'} icon={reversible ? undefined : state.icon}>
+                    {reversible ? <StageIcon name="trade-protected" size={12} /> : null}
                     {state.label}
                   </Badge>
                 </div>

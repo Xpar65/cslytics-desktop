@@ -1,6 +1,6 @@
 import type { EngineDatabase } from '../../db/database.js';
 import { OPEN_STEP_STATES_SQL } from '../../db/work.js';
-import { assertAccountScope, bounded, queryPage, type PageEnvelope, type Param, type ScopedPageRequest } from './paging.js';
+import { PAGE_READS, assertAccountScope, bounded, queryPage, type PageEnvelope, type Param, type ScopedPageRequest } from './paging.js';
 
 export type HistoryPageRequest = ScopedPageRequest;
 export type HistoryPageRow = { accountId: string; sourceKey: string; listingId: string | null; occurredAt: string; eventType: number; amountCents: number | null; currency: number | null; hashName: string | null };
@@ -21,7 +21,7 @@ export function pageTransfers(database: EngineDatabase, request: ScopedPageReque
   const marks = accounts.map(() => '?').join(',');
   // One row per source's send hop, in the transfer's own words: the hop and the offer it put up
   // decide (`TransferStore.batches` reads the same hops the same way).
-  return queryPage(database,request,'transfers',`SELECT s.account_id AS accountId,d.destination_account_id AS destinationAccountId,
+  return queryPage(database,request,'transfers',PAGE_READS.transfers,`SELECT s.account_id AS accountId,d.destination_account_id AS destinationAccountId,
     s.command_id AS commandId,s.offer_id AS offerId,
     CASE WHEN s.state='DONE' THEN 'DONE'
       WHEN s.state IN ('FAILED','STOPPED') AND o.state_code IN (1,4,5,6,7,8,10) THEN 'ENDED'
@@ -54,7 +54,7 @@ export function pageHistory(database: EngineDatabase, request: HistoryPageReques
   // event posted is keyed by the event (`market-history:` and its id), one primary-key lookup.
   // The name is what the venue called the item when its body said, else what the order it names
   // was called.
-  return queryPage(database, request, 'history', `SELECT h.account_id AS accountId, h.event_id AS sourceKey,
+  return queryPage(database, request, 'history', PAGE_READS.history, `SELECT h.account_id AS accountId, h.event_id AS sourceKey,
     h.listing_id AS listingId, h.occurred_at AS occurredAt, h.event_type AS eventType,
     COALESCE(h.hash_name, (SELECT v.hash_name FROM venue_order v WHERE v.account_id=h.account_id AND v.venue='steam' AND v.venue_order_id=h.listing_id)) AS hashName,
     (SELECT CASE WHEN e.amount_basis='EVIDENCED' THEN e.amount_cents END FROM economic_event e
@@ -108,7 +108,7 @@ export function pageHistoryTimes(database: EngineDatabase, request: HistoryTimes
     FROM market_history_time t`;
   const keys = ['accountId', 'observationId', 'sourceKey'];
   if (since === undefined) {
-    return queryPage(database, request, 'history.times', `${columns} WHERE t.account_id IN (${accounts.map(() => '?')})`, [...accounts], keys);
+    return queryPage(database, request, 'history.times', PAGE_READS['history-times'], `${columns} WHERE t.account_id IN (${accounts.map(() => '?')})`, [...accounts], keys);
   }
   const floor = database.raw().prepare(`SELECT id FROM observation WHERE account_id=? AND surface='steam-market-listing-times' AND finished_at<? ORDER BY id DESC LIMIT 1`);
   const branches: string[] = [];
@@ -118,7 +118,7 @@ export function pageHistoryTimes(database: EngineDatabase, request: HistoryTimes
     branches.push(`${columns} WHERE t.account_id=? AND t.observation_id>?`, `${columns} WHERE t.account_id=? AND t.conflict_obs>? AND t.observation_id<=?`);
     params.push(accountId, below, accountId, below, below);
   }
-  return queryPage(database, request, 'history.times', branches.join(' UNION ALL '), params, keys);
+  return queryPage(database, request, 'history.times', PAGE_READS['history-times'], branches.join(' UNION ALL '), params, keys);
 }
 
 export function pageOrders(database: EngineDatabase, request: ScopedPageRequest): PageEnvelope<OrderPageRow> {
@@ -128,13 +128,13 @@ export function pageOrders(database: EngineDatabase, request: ScopedPageRequest)
   if (request.filter?.state) { where += ' AND state=?'; params.push(request.filter.state); }
   if (request.filter?.search) { where += ' AND order_id=?'; params.push(request.filter.search); }
   const n = (database.raw().prepare(`SELECT COUNT(*) AS n FROM venue_order WHERE ${where}`).get(...params) as { n: number }).n;
-  return queryPage(database, request, 'orders', `SELECT account_id AS accountId, order_id AS orderId, venue, state, side, opened_at AS openedAt,
+  return queryPage(database, request, 'orders', PAGE_READS.orders, `SELECT account_id AS accountId, order_id AS orderId, venue, state, side, opened_at AS openedAt,
     price_cents AS priceCents, currency FROM venue_order WHERE ${where}`, params, ['accountId', 'openedAt', 'orderId'],
     { handles: n, quantity: n, groups: n, rows: n });
 }
 export function pageActivity(database: EngineDatabase, request: ScopedPageRequest): PageEnvelope<ActivityPageRow> {
   const accounts = assertAccountScope(database, request.accountIds);
-  return queryPage(database, request, 'activity', `SELECT account_id AS accountId,id,kind,at FROM event WHERE account_id IN (${accounts.map(() => '?')})`, accounts, ['accountId', 'at', 'id']);
+  return queryPage(database, request, 'activity', PAGE_READS.activity, `SELECT account_id AS accountId,id,kind,at FROM event WHERE account_id IN (${accounts.map(() => '?')})`, accounts, ['accountId', 'at', 'id']);
 }
 
 /**
@@ -165,7 +165,7 @@ export function pageTrades(database: EngineDatabase, request: ScopedPageRequest)
   if (search) { where.push('(rowId=? OR counterparty=?)'); params.push(search, search); }
   if (where.length) filtered += ` WHERE ${where.join(' AND ')}`;
   const n = (database.raw().prepare(`SELECT COUNT(*) AS n FROM (${filtered})`).get(...params) as { n: number }).n;
-  return queryPage(database, request, 'trades', filtered, params, ['accountId', 'occurredAt', 'rowId'],
+  return queryPage(database, request, 'trades', PAGE_READS.trades, filtered, params, ['accountId', 'occurredAt', 'rowId'],
     { handles: n, quantity: n, groups: n, rows: n });
 }
 
@@ -183,7 +183,7 @@ export function pageLedger(database: EngineDatabase, request: ScopedPageRequest)
   if (request.filter?.state) { where += ' AND kind=?'; params.push(request.filter.state); }
   if (request.filter?.search) { where += ' AND (source_key=? OR order_id=? OR trade_id=? OR listing_id=?)'; params.push(request.filter.search, request.filter.search, request.filter.search, request.filter.search); }
   const n = (database.raw().prepare(`SELECT COUNT(*) AS n FROM economic_event WHERE ${where}`).get(...params) as { n: number }).n;
-  return queryPage(database, request, 'ledger', `SELECT account_id AS accountId, source_key AS sourceKey, kind,
+  return queryPage(database, request, 'ledger', PAGE_READS.ledger, `SELECT account_id AS accountId, source_key AS sourceKey, kind,
     occurred_at AS occurredAt, quantity, amount_cents AS amountCents, fee_cents AS feeCents, currency,
     amount_basis AS amountBasis, order_id AS orderId, trade_id AS tradeId,
     listing_id AS listingId, corrects_source_key AS correctsSourceKey FROM economic_event WHERE ${where}`,

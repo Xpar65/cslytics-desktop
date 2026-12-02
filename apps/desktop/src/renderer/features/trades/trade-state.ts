@@ -1,4 +1,4 @@
-import type { CsfloatCheck, TradeCsfloatLink, TradeEntry, TradeFlow, TradeItemGroup, TradeItemRow, TradeListRow, TradeOriginClass, TradeOriginKind, TradePreview, TradeStage } from '@cslytics/engine';
+import type { CsfloatCheck, TradeCsfloatLink, TradeEntry, TradeFlow, TradeItemGroup, TradeItemRow, TradeListRow, TradeOriginClass, TradeOriginKind, TradePreview, TradeRank, TradeStage, TradeSummary } from '@cslytics/engine';
 import type { IconName } from '../../components/Icon.js';
 import { TRADE_STATUS, formatDateTime, formatUsd, plural, stateLabel, type StateLabel, type Tone } from '../../lib/labels.js';
 export { steamProfileUrl as profileUrl } from '@cslytics/catalogue';
@@ -88,6 +88,25 @@ export const TRADE_ORIGIN_CLASS: Readonly<Record<TradeOriginClass, { label: stri
   other: { label: 'Other', icon: 'globe' }
 };
 
+/**
+ * The rank of an offer waiting on the person (`TradeRank`): one they received that Steam lists open.
+ * The list sorts them first, and they are the only rows it tints and tags; the navigation counts them
+ * beside Trades. Every other pending trade waits on someone else, and its stage says so.
+ */
+export const WAITING_ON_YOU: TradeRank = 4;
+export const WAITING_TAG = { label: 'To accept', hint: 'An offer you received, waiting for you to accept or decline it' } as const;
+
+/** How many offers in a summary wait on the person: the count beside Trades in the navigation. */
+export function waitingCount(summary: Pick<TradeSummary, 'counts'>): number {
+  return summary.counts.reduce((sum, row) => sum + (row.rank === WAITING_ON_YOU ? row.count : 0), 0);
+}
+
+/**
+ * The walks whose rows the trades reads are made of. A notice from one re-reads them; `gc-inventory`
+ * is here because an own transfer finishes on an inventory walk.
+ */
+export const TRADE_SURFACES: readonly string[] = ['steam-trade-offers', 'steam-trade-history', 'csfloat-trades', 'gc-inventory'];
+
 /** The stages and the kinds in the order the filters offer them. */
 export const STAGE_ORDER = Object.keys(TRADE_STAGE) as TradeStage[];
 export const KIND_ORDER = Object.keys(TRADE_ORIGIN_CLASS) as TradeOriginClass[];
@@ -110,6 +129,30 @@ export function stageBadge(row: Pick<TradeListRow, 'stage' | 'offerStatus' | 'tr
 }
 
 export type TradeStateText = { headline: string; detail: string | null; tone: Tone; icon: StageIconName };
+
+/**
+ * What the selected trade offers a person to do about it (requirements §3.7.2): Accept and Decline
+ * on an offer they received while Steam last showed it open; what is under way once one was pressed,
+ * until a walk shows the offer accepted or declined; and the reason the last answer failed, with the
+ * buttons back. Nothing for a sent offer, a trade seen only in history, or an offer a transfer between
+ * owned accounts is accepting itself. The engine's admission is the gate; this only words it.
+ */
+export type OfferAnswerView =
+  | { kind: 'none' }
+  | { kind: 'open'; failed: string | null }
+  | { kind: 'answering'; response: 'accept' | 'decline'; reason: string | null };
+
+/** A transfer's words once it has nothing left to do (`db/transfers.ts`). */
+const FINISHED_TRANSFER = new Set(['DONE', 'ENDED', 'FAILED']);
+const OPEN_HOP = new Set(['QUEUED', 'SENT', 'AWAITING_OBSERVATION', 'RETRYING']);
+
+export function offerAnswerView(entry: Pick<TradeEntry, 'direction' | 'offerId' | 'offerStatus' | 'listed' | 'transfer' | 'answer'>): OfferAnswerView {
+  if (entry.direction !== 'RECEIVED' || !entry.offerId) return { kind: 'none' };
+  if (entry.answer && OPEN_HOP.has(entry.answer.state)) return { kind: 'answering', response: entry.answer.response, reason: entry.answer.reason };
+  if (entry.offerStatus !== 'ACTIVE' || entry.listed === 0) return { kind: 'none' };
+  if (entry.transfer && !FINISHED_TRANSFER.has(entry.transfer.state)) return { kind: 'none' };
+  return { kind: 'open', failed: entry.answer?.state === 'FAILED' ? entry.answer.reason : null };
+}
 
 /** The fields `describeTradeState` reads. A list row has most; an entry has them all. */
 export type TradeStateInput = Pick<TradeListRow, 'stage' | 'direction' | 'offerStatus' | 'tradeStatus' | 'listed' | 'origin' | 'sortAt' | 'settlesAt' | 'acceptedAt'> & {
@@ -200,7 +243,7 @@ function describeOpenOrEnded(entry: TradeStateInput, other: string, sent: boolea
     case 'ACTIVE':
       return sent
         ? { headline: `Waiting for ${other} to accept`, detail: entry.expiresAt ? `Expires ${formatDateTime(entry.expiresAt)}.` : null, tone: 'accent', icon: 'hourglass' }
-        : { headline: 'Waiting for you to accept or decline it in Steam', detail: entry.expiresAt ? `Expires ${formatDateTime(entry.expiresAt)}.` : null, tone: 'accent', icon: 'hourglass' };
+        : { headline: 'Waiting for you to accept or decline it', detail: entry.expiresAt ? `Expires ${formatDateTime(entry.expiresAt)}.` : null, tone: 'accent', icon: 'hourglass' };
     case 'PENDING_CONFIRMATION':
       return sent
         ? { headline: 'Waiting for you to confirm on the Steam mobile app', detail: 'Nothing leaves the account until you do.', tone: 'accent', icon: 'smartphone' }

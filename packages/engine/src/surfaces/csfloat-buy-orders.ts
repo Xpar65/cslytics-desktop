@@ -52,6 +52,14 @@ export class CsfloatBuyOrderService {
     return this.walk(accountId);
   }
 
+  /**
+   * The store a complete walk of the book writes through (`CsfloatStore.observeBuyOrders`). Isolated so a saboteur's
+   * store can restate every order of every walk.
+   */
+  protected bookStore(): CsfloatStore {
+    return new CsfloatStore(this.context.database);
+  }
+
   protected async walk(accountId: AccountId): Promise<BuyOrderBookSyncResult> {
     const startedAt = this.context.now();
     const connection = this.store.connection(accountId, CSFLOAT_VENUE);
@@ -122,7 +130,7 @@ export class CsfloatBuyOrderService {
       });
       // Only a complete walk may conclude absence, and this one write is how it does: every order
       // shown is on the book, every order not shown is gone and ended on what the book said.
-      new CsfloatStore(database).observeBuyOrders(accountId, id, orders, this.context.now());
+      this.bookStore().observeBuyOrders(accountId, id, orders, this.context.now());
       return id;
     });
     this.context.signals.emit({ kind: 'observed', accountId, surface: CSFLOAT_BUY_ORDER_SURFACE, complete: true, observationId });

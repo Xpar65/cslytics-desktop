@@ -4,6 +4,7 @@ import type {
   CasketRead,
   GcEvent,
   GcStatus,
+  KeychainOffset,
   MutationOutcome,
   RawEconAttribute,
   RawEconItem,
@@ -14,6 +15,21 @@ import type {
 import type { CredentialVault } from './vault.js';
 import { SteamClientSessionPool, type SteamClient } from './client-session.js';
 import { decodeEconAttribute } from './econ-attributes.js';
+import {
+  KEYCHAIN_MSG,
+  NOTIFY_APPLY_KEYCHAIN,
+  NOTIFY_REMOVE_KEYCHAIN,
+  REMOVE_KEYCHAIN_TOOL_ITEM_ID,
+  SO_TYPE_KEYCHAIN_REMOVE_TOOL_CHARGES,
+  decodeKeychainRemoveToolCharges,
+  decodeSoCacheSubscribed,
+  decodeSoMultipleObjects,
+  decodeSoSingleObject,
+  decodeWelcomeCaches,
+  encodeApplySticker,
+  encodeUseItem,
+  type SoCacheType
+} from './keychain-protocol.js';
 
 type Session = {
   user: SteamClient;
@@ -24,6 +40,12 @@ type Session = {
   blockedApp: number | null;
   detail: string | null;
   observedAt: string | null;
+  /**
+   * The account's charm-detachment charges as the object cache last said: null until a welcome
+   * has been read on this client, 0 when the welcome carried no counter. `globaloffensive` routes
+   * only items out of the cache, so the adapter reads this object type off the raw messages.
+   */
+  keychainCharges: number | null;
   /**
    * Survives a reconnect. `InventoryService.startEventLoop` is iterating this queue for the
    * life of the account, so replacing it would leave that loop reading a stream nothing ever
@@ -248,6 +270,8 @@ export class SteamGcAdapter implements SteamGcPort {
       blockedApp: existing?.blockedApp ?? null,
       detail: existing?.detail ?? null,
       observedAt: existing?.observedAt ?? null,
+      // A new client reads its own welcome; the last client's count is not carried across.
+      keychainCharges: null,
       events: existing?.events ?? new AsyncQueue<GcEvent>()
     };
     this.sessions.set(accountId, session);
@@ -464,6 +488,75 @@ export class SteamGcAdapter implements SteamGcPort {
     }
   }
 
+  // --- Charms ----------------------------------------------------------------------------------
+
+  async getKeychainCharges(accountId: AccountId): Promise<{ charges: number; generation: number }> {
+    const session = this.session(accountId);
+    return { charges: session.keychainCharges ?? 0, generation: session.generation };
+  }
+
+  /**
+   * Attaches a charm: `ApplySticker` with the charm as the tool, the weapon as the item and the
+   * three offsets, and nothing else. The slot field is left off on purpose. The game never sets
+   * it for a charm, and the same message with the slot written, even as 0, was answered by
+   * silence (measured 2026-11-22; corpus `cs2-gc.keychain.apply`).
+   */
+  async applyKeychain(accountId: AccountId, charmId: string, itemId: string, offset: KeychainOffset): Promise<MutationOutcome> {
+    return this.customize(accountId, itemId, NOTIFY_APPLY_KEYCHAIN, 'ApplyKeychain',
+      encodeApplySticker({ stickerItemId: charmId, itemItemId: itemId, stickerOffsetX: offset.x, stickerOffsetY: offset.y, stickerOffsetZ: offset.z }),
+      `ApplyKeychain notification after the object destroy of ${itemId}; the charm is proven by a later inventory observation`);
+  }
+
+  /**
+   * Detaches a charm: `ApplySticker` whose tool is the item id the game makes up for the
+   * detachment charge, a definition with no inventory item of its own, and whose item is the weapon.
+   */
+  async removeKeychain(accountId: AccountId, itemId: string): Promise<MutationOutcome> {
+    return this.customize(accountId, itemId, NOTIFY_REMOVE_KEYCHAIN, 'RemoveKeychain',
+      encodeApplySticker({ stickerItemId: REMOVE_KEYCHAIN_TOOL_ITEM_ID, itemItemId: itemId }),
+      `RemoveKeychain notification after the object destroy of ${itemId}; the charm and the weapon are proven by a later inventory observation`);
+  }
+
+  /**
+   * One charm message and its answer. Both ways the Game Coordinator destroys the weapon's object
+   * and then sends the notification naming the new ids, so the answer is that pair: the destroy
+   * says which request it is, the notification says what came of it.
+   */
+  private async customize(accountId: string, itemId: string, request: number, name: string, body: Buffer, evidence: string): Promise<MutationOutcome> {
+    const session = this.sessions.get(accountId);
+    if (!session || !isLive(session)) return { kind: 'DEFINITIVELY_REJECTED', reason: 'gc-disconnected', raw: null };
+    const send = rawSender(session);
+    if (!send) return { kind: 'DEFINITIVELY_REJECTED', reason: 'client-cannot-send', raw: null };
+    try {
+      const itemIds = await waitForCustomization(session.gc, request, itemId, this.operationTimeoutMs, () => {
+        send(KEYCHAIN_MSG.ApplySticker, body);
+      });
+      return { kind: 'SUBMITTED', evidence, raw: { notification: name, itemIds } };
+    } catch (error) {
+      return { kind: 'AMBIGUOUS', cause: errorMessage(error).includes('timeout') ? 'timeout' : 'transport', raw: errorMessage(error) };
+    }
+  }
+
+  /**
+   * Uses an item: `UseItemRequest` naming it. The answer waited for is the item's own object
+   * destroy, which arrived about 270 ms after the send for a detachment pack; the response
+   * message that follows says nothing a caller can act on.
+   */
+  async useItem(accountId: AccountId, itemId: string): Promise<MutationOutcome> {
+    const session = this.sessions.get(accountId);
+    if (!session || !isLive(session)) return { kind: 'DEFINITIVELY_REJECTED', reason: 'gc-disconnected', raw: null };
+    const send = rawSender(session);
+    if (!send) return { kind: 'DEFINITIVELY_REJECTED', reason: 'client-cannot-send', raw: null };
+    try {
+      await waitForItemRemoval(session.gc, itemId, this.operationTimeoutMs, () => {
+        send(KEYCHAIN_MSG.UseItemRequest, encodeUseItem(itemId));
+      });
+      return { kind: 'SUBMITTED', evidence: `the object destroy of ${itemId}; what the use granted is proven by a later read`, raw: { removed: itemId } };
+    } catch (error) {
+      return { kind: 'AMBIGUOUS', cause: errorMessage(error).includes('timeout') ? 'timeout' : 'transport', raw: errorMessage(error) };
+    }
+  }
+
   /**
    * One store or retrieve. Moves may overlap: a command sends the next one without waiting for this
    * one's answer (bulk storage plan D1), so the answer is matched by the item's own SO event and
@@ -512,6 +605,15 @@ export class SteamGcAdapter implements SteamGcPort {
     session.gc.on('itemRemoved', (item: any) => {
       session.generation += 1;
       session.events.push({ kind: 'removed', itemId: String(item?.id ?? item), generation: session.generation });
+    });
+    // The object cache beyond items. Every GC message passes here; only the cache messages are read.
+    session.user.on('receivedFromGC', (appid: unknown, msgType: unknown, payload: unknown) => {
+      if (Number(appid) !== CS2_APP_ID || !(payload instanceof Uint8Array)) return;
+      try {
+        noteKeychainCharges(session, Number(msgType), payload);
+      } catch {
+        // A cache message this adapter cannot read changes nothing it knows.
+      }
     });
     session.gc.on('disconnectedFromGC', (reason: unknown) => {
       session.generation += 1;
@@ -769,6 +871,97 @@ async function waitForNotification(
     gc.once('disconnectedFromGC', disconnected);
     action();
   });
+}
+
+/**
+ * Sends, then waits for the object destroy of `goneItemId` and one notification of `request` kind,
+ * in either order, and answers the notification's item ids.
+ *
+ * A charm going on or coming off ends the weapon's id, so the notification cannot be matched to
+ * the request by an id it carries: it names items that did not exist when the request was sent.
+ * The destroy of the weapon the request named is what ties the two together.
+ */
+async function waitForCustomization(gc: any, request: number, goneItemId: string, timeoutMs: number, action: () => void): Promise<string[]> {
+  return new Promise<string[]>((resolve, reject) => {
+    let gone = false;
+    let notified: string[] | null = null;
+    const timer = setTimeout(() => { cleanup(); reject(new Error(`notification ${request} timeout`)); }, timeoutMs);
+    const settle = (): void => {
+      if (!gone || notified === null) return;
+      cleanup();
+      resolve(notified);
+    };
+    const removed = (item: any): void => {
+      if (String(item?.id ?? item) !== goneItemId) return;
+      gone = true;
+      settle();
+    };
+    const notification = (itemIds: unknown, type: unknown): void => {
+      if (Number(type) !== request) return;
+      notified = Array.isArray(itemIds) ? itemIds.map(String) : [];
+      settle();
+    };
+    const disconnected = (): void => { cleanup(); reject(new Error('GC disconnected')); };
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      gc.removeListener('itemRemoved', removed);
+      gc.removeListener('itemCustomizationNotification', notification);
+      gc.removeListener('disconnectedFromGC', disconnected);
+    };
+    gc.on('itemRemoved', removed);
+    gc.on('itemCustomizationNotification', notification);
+    gc.once('disconnectedFromGC', disconnected);
+    action();
+  });
+}
+
+/** Sends, then waits for the object destroy of one item. */
+async function waitForItemRemoval(gc: any, itemId: string, timeoutMs: number, action: () => void): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => { cleanup(); reject(new Error(`object destroy of ${itemId} timeout`)); }, timeoutMs);
+    const removed = (item: any): void => {
+      if (String(item?.id ?? item) !== itemId) return;
+      cleanup();
+      resolve();
+    };
+    const disconnected = (): void => { cleanup(); reject(new Error('GC disconnected')); };
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      gc.removeListener('itemRemoved', removed);
+      gc.removeListener('disconnectedFromGC', disconnected);
+    };
+    gc.on('itemRemoved', removed);
+    gc.once('disconnectedFromGC', disconnected);
+    action();
+  });
+}
+
+/**
+ * Keeps `session.keychainCharges` in step with the object cache.
+ *
+ * The counter is object type 15. A welcome that carries none means the account holds no charge,
+ * so a welcome always settles the count; afterwards the object is created by the first pack used,
+ * changed by every detach and pack, and would be destroyed if Steam ever removed it.
+ */
+function noteKeychainCharges(session: Session, msgType: number, payload: Uint8Array): void {
+  const fromCaches = (types: SoCacheType[]): number | null => {
+    const counter = types.find((type) => type.typeId === SO_TYPE_KEYCHAIN_REMOVE_TOOL_CHARGES);
+    return counter?.objects[0] ? decodeKeychainRemoveToolCharges(counter.objects[0]) : null;
+  };
+  if (msgType === KEYCHAIN_MSG.ClientWelcome) {
+    session.keychainCharges = fromCaches(decodeWelcomeCaches(payload)) ?? 0;
+  } else if (msgType === KEYCHAIN_MSG.SOCacheSubscribed) {
+    const charges = fromCaches(decodeSoCacheSubscribed(payload));
+    if (charges !== null) session.keychainCharges = charges;
+  } else if (msgType === KEYCHAIN_MSG.SOCreate || msgType === KEYCHAIN_MSG.SOUpdate || msgType === KEYCHAIN_MSG.SODestroy) {
+    const object = decodeSoSingleObject(payload);
+    if (object.typeId !== SO_TYPE_KEYCHAIN_REMOVE_TOOL_CHARGES) return;
+    session.keychainCharges = msgType === KEYCHAIN_MSG.SODestroy ? 0 : decodeKeychainRemoveToolCharges(object.objectData);
+  } else if (msgType === KEYCHAIN_MSG.SOUpdateMultiple) {
+    for (const object of decodeSoMultipleObjects(payload)) {
+      if (object.typeId === SO_TYPE_KEYCHAIN_REMOVE_TOOL_CHARGES) session.keychainCharges = decodeKeychainRemoveToolCharges(object.objectData);
+    }
+  }
 }
 
 function mapAttribute(attribute: any): RawEconAttribute {

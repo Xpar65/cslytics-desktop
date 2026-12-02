@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { kindKeySql, wearBandSql } from '@cslytics/ports';
 import type { EngineDatabase } from '../../db/database.js';
 import { inventoryQuery, inventoryTotals, type InventoryFilter } from '../../db/inventory-query.js';
-import { assertAccountScope, boundPageSize, bounded, decode, hash, queryPage, readRevision, type PageEnvelope, type Param, type ScopedPageRequest } from './paging.js';
+import { PAGE_READS, assertAccountScope, boundPageSize, bounded, decode, hash, pageRevision, queryPage, readRevision, type PageEnvelope, type Param, type ScopedPageRequest } from './paging.js';
 
 /**
  * `'name'` is deliberately absent. Sorting by name needs names, and the engine has none — the
@@ -103,11 +103,11 @@ export function pageInventory(database: EngineDatabase, request: InventoryPageRe
   const size = boundPageSize(request.pageSize);
   const keys = request.sort === 'defIndex' ? ['accountId', 'defIndex', 'rowKey'] : ['accountId', 'rowKey'];
   const binding = hash({ domain: 'inventory', accounts, filter: request.filter ?? {}, sort: request.sort ?? 'localId' });
-  const marks = database.revisionMarks(accounts);
   // The catalogue revision used to be hashed in here, which meant a name refresh invalidated every
   // open inventory cursor. Renaming an item changes nothing about which handles exist or how they
   // page, so it no longer participates — and now it could not, since the engine has no catalogue.
-  const revision = hash([marks, readRevision(database, accounts)]);
+  // Bound to the surfaces the statement reads (`PAGE_READS`), as every paged read is.
+  const revision = pageRevision(database, accounts, PAGE_READS.inventory);
   const cursor = request.cursor ? decode(request.cursor) : undefined;
   if (cursor && (cursor.binding !== binding || cursor.revision !== revision || cursor.after.length !== keys.length)) {
     return { kind: 'stale-page', reason: 'cursor does not match surface, scope, filter, sort or revision' };
@@ -183,6 +183,7 @@ function pageInventoryOrdered(database: EngineDatabase, request: InventoryPageRe
     // The order is part of what a cursor means: a cursor into one order is stale in another.
     { ...request, filter: byKeys ? { ...filter, keyOrder: hash(order) } : filter },
     'inventory',
+    PAGE_READS.inventory,
     sql,
     params,
     keys,
@@ -220,8 +221,7 @@ export function pageInventoryGroups(database: EngineDatabase, request: Inventory
   const size = boundPageSize(request.pageSize);
   const filter = request.filter ?? {};
   const binding = hash({ domain: 'inventory-groups', accounts, filter });
-  const marks = database.revisionMarks(accounts);
-  const revision = hash([marks, readRevision(database, accounts)]);
+  const revision = pageRevision(database, accounts, PAGE_READS.inventory);
   const cursor = request.cursor ? decode(request.cursor) : undefined;
   if (cursor && (cursor.binding !== binding || cursor.revision !== revision || cursor.after.length !== 2)) {
     return { kind: 'stale-page', reason: 'cursor does not match surface, scope, filter or revision' };
@@ -312,7 +312,7 @@ export function pageStorage(database: EngineDatabase, request: ScopedPageRequest
   const accounts = assertAccountScope(database, request.accountIds);
   // A unit's asset id is its casket id and never changes: a unit cannot be listed or traded, so
   // nothing that retires an asset id (a trade, a sale — rule 3) ever happens to one.
-  const result = queryPage<StoragePageRow>(database, request, 'storage', `SELECT u.account_id AS accountId,u.casket_id AS casketId,
+  const result = queryPage<StoragePageRow>(database, request, 'storage', PAGE_READS.storage, `SELECT u.account_id AS accountId,u.casket_id AS casketId,
     (SELECT i.local_id FROM item i WHERE i.account_id=u.account_id AND i.asset_id=u.casket_id AND i.def_index=1201 AND i.location<>'MISSING') AS localId,
     u.label,u.contains_count AS reportedCount,
     (SELECT COALESCE(SUM(i.quantity),0) FROM item i WHERE i.account_id=u.account_id AND i.location='CASKET' AND i.casket_id=u.casket_id) AS knownQuantity,

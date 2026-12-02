@@ -15,6 +15,13 @@ import { z } from 'zod';
 
 const accountScope = z.array(z.string().min(1)).min(1).max(32);
 /**
+ * The surfaces `refresh.now` may name: the engine's `REFRESHABLE_SURFACES`, spelled here because this file imports
+ * nothing but Zod (`tests/unit/refresh-surfaces.test.ts` holds the two lists equal).
+ */
+export const REFRESH_NOW_SURFACES = ['steam-persona', 'gc-inventory', 'gc-storage-units', 'gc-casket', 'steam-market', 'steam-market-history',
+  'steam-wallet', 'steam-trade-offers', 'steam-trade-history', 'csfloat-account-status', 'csfloat-stall', 'csfloat-trades', 'csfloat-inventory',
+  'csfloat-buy-orders', 'csfloat-listing'] as const;
+/**
  * Whose a command is: a person's (the default, and all the desktop ever sends) or a strategy's
  * acting for one. A strategy's is refused on an item a person acted on until they hand it over
  * (`authority.set`), and may never force a price change.
@@ -151,7 +158,11 @@ const recordFilter = z.object({ search: z.string().max(200).optional(), state: z
  * drift: a command the runtime does not know is refused by name, never answered with nothing.
  */
 export const runtimeCommandSchema = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('csfloat.page'), accountId: z.string().min(1), book: z.enum(['inventory','listings','sales','operations']), cursor }).strict(),
+  // `states`: the sales or listings book in only those of the venue's words (a sale's `queued`, `pending`, ...; a listing's
+  // `listed`, `sold`, ...). A listing's `listed` is one the last complete stall walk shows; every other word is the venue's
+  // last word. Absent, every row, as it always was; asked of another book, refused.
+  z.object({ type: z.literal('csfloat.page'), accountId: z.string().min(1), book: z.enum(['inventory','listings','sales','operations']), cursor,
+    states: z.array(z.string().min(1).max(32)).min(1).max(16).optional() }).strict(),
   z.object({ type: z.literal('csfloat.overview'), accountId: z.string().min(1) }).strict(),
   z.object({ type: z.literal('csfloat.refresh'), accountId: z.string().min(1), eligibility: z.boolean() }).strict(),
   z.object({ type: z.literal('csfloat.protection'), enabled: z.boolean() }).strict(),
@@ -354,6 +365,8 @@ export const runtimeCommandSchema = z.discriminatedUnion('type', [
     origin: z.enum(['marketplace','transfers','other']).optional(), flow: z.enum(['out','in']).optional(), pageSize, cursor }).strict(),
   z.object({ type: z.literal('trades.summary'), accountIds: accountScope }).strict(),
   z.object({ type: z.literal('trades.entry'), accountId: z.string().min(1), entryKey: tradeEntryKey }).strict(),
+  // A person accepts or declines an offer they received (requirements §3.7.2). Steam's offer ids are digits.
+  z.object({ type: z.literal('tradeOffer.respond'), accountId: z.string().min(1), offerId: z.string().regex(/^[0-9]{1,20}$/), response: z.enum(['accept', 'decline']) }).strict(),
   z.object({ type: z.literal('trades.items'), accountId: z.string().min(1), entryKey: tradeEntryKey, side: z.enum(['GIVE','RECEIVE']),
     groupKey: z.string().min(1).max(600).optional(), pageSize, cursor }).strict(),
   ...(['transfer.plan','transfer.submit'] as const).map(type => z.object({
@@ -474,6 +487,13 @@ export const runtimeCommandSchema = z.discriminatedUnion('type', [
   // price the runtime passes through, kept by nothing (portfolio and pricing plan D5, D17). Main
   // asks it only for a wallet whose currency the anonymous book is not priced in.
   z.object({ type: z.literal('steam.orderBook'), accountId: z.string().min(1), name: z.string().min(1).max(200) }).strict(),
+  // CSFloat's public market for one name, read with the account's own key for the Items page: the
+  // cheapest listings, the plain buy orders, or the daily sales (a skin's wear by its paint index).
+  // Passed through and kept by nothing, as `steam.orderBook` is; the key never leaves the vault.
+  z.object({
+    type: z.literal('csfloat.market'), accountId: z.string().min(1), name: z.string().min(1).max(200),
+    part: z.enum(['listings', 'bids', 'sales']), paintIndex: z.number().int().min(0).max(100_000).nullable().optional()
+  }).strict(),
   // Connection state per account, for an indicator. Named accounts for the same reason
   // `portfolio.read` names them: there is no current account to fall back on.
   z.object({ type: z.literal('session.status'), accountIds: z.array(z.string().min(1)).min(1).max(32) }).strict(),
@@ -485,7 +505,15 @@ export const runtimeCommandSchema = z.discriminatedUnion('type', [
   // is meant to stay free for a game on another computer. Absent means both.
   z.object({ type: z.literal('session.connect'), accountId: z.string().min(1), cs2: z.boolean().optional() }).strict(),
   z.object({ type: z.literal('session.signOut'), accountId: z.string().min(1) }).strict(),
-  z.object({ type: z.literal('refresh.now'), accountIds: accountScope }).strict(),
+  // *Refresh now*. With nothing else, every scope of each account walked as new and every hold a person may lift lifted:
+  // the window's button. A caller that wants less names it: `surfaces` reads only those of the account's scopes and
+  // lifts no other scope's hold, `maxAgeMs` answers a scope whose latest walk is complete and began within it without a
+  // walk, `unasked` reads the surfaces with a daily allowance as work, `contents: false` leaves the storage units out.
+  z.object({ type: z.literal('refresh.now'), accountIds: accountScope,
+    surfaces: z.array(z.enum(REFRESH_NOW_SURFACES)).min(1).max(REFRESH_NOW_SURFACES.length).optional(),
+    maxAgeMs: z.number().int().min(0).max(24 * 60 * 60_000).optional(),
+    unasked: z.boolean().optional(),
+    contents: z.boolean().optional() }).strict(),
   // A machine woke up. Sent with no accounts named: the runtime refreshes the accounts it is
   // already keeping current, and never signs in one that was left signed out.
   z.object({ type: z.literal('refresh.resume') }).strict(),
@@ -516,12 +544,18 @@ export const RUNTIME_COMMAND_TYPES: ReadonlySet<string> = new Set(
  * read models the only path data travels, keeps this schema the narrow waist it is, and makes a
  * dropped or duplicated notification cost one stale second rather than a wrong screen — which
  * matters, because nothing here is delivered reliably and nothing acknowledges it.
+ *
+ * `rows`, optional, counts what changed without carrying it: how many rows of the record's paged
+ * tables the notice is the first to cover. `0` is a walk that changed nothing a paged read of its
+ * surface shows; absent is "the engine cannot say". The engine's `RefreshNotice` has the rule. The
+ * desktop's window never reads it, and the host's HTTP stream leaves it out.
  */
 export const changeNotificationSchema = z.object({
   kind: z.literal('changed'),
   accountId: z.string().min(1),
   surfaces: z.array(z.string().min(1)).max(16),
-  at: z.string().min(1)
+  at: z.string().min(1),
+  rows: z.number().int().min(0).optional()
 }).strict();
 
 export type ChangeNotification = z.infer<typeof changeNotificationSchema>;

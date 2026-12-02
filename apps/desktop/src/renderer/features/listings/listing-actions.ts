@@ -97,6 +97,48 @@ export function stageListing(row: NamedListing): StagedListing {
 }
 
 /**
+ * What staging a selection of listings would do, row by row.
+ *
+ * A press stages only what is not staged yet: a row already in the workspace keeps what was typed
+ * on it, and staging it again would only open it. A busy row is left out, because Steam's rows are
+ * sent as one command and the engine refuses the whole command over one item another command
+ * already names. A row its venue would refuse (`repriceBlocked`) is left out with its reason.
+ */
+export type StagePlan = {
+  /** What the press adds to the workspace. */
+  unstaged: NamedListing[];
+  /** Could be staged, and already are. */
+  staged: NamedListing[];
+  busy: NamedListing[];
+  /** Each reason a listing cannot be repriced, with the listings it holds back, in selection order. */
+  blocked: Array<{ reason: string; rows: NamedListing[] }>;
+};
+
+export function stagePlan(rows: readonly NamedListing[], isStaged: (key: string) => boolean, isBusy: (row: NamedListing) => boolean): StagePlan {
+  const plan: StagePlan = { unstaged: [], staged: [], busy: [], blocked: [] };
+  for (const row of rows) {
+    const reason = repriceBlocked(row);
+    if (reason !== null) {
+      const group = plan.blocked.find((entry) => entry.reason === reason);
+      if (group) group.rows.push(row);
+      else plan.blocked.push({ reason, rows: [row] });
+    } else if (isBusy(row)) plan.busy.push(row);
+    else if (isStaged(listingKey(row))) plan.staged.push(row);
+    else plan.unstaged.push(row);
+  }
+  return plan;
+}
+
+/**
+ * The button a selection of several listings offers, or `null` when none of them can be staged.
+ * Once every listing that can be staged is, the press only opens the workspace, and says so.
+ */
+export function stageVerb(plan: StagePlan): 'Stage listings' | 'Open the listing workspace' | null {
+  if (plan.unstaged.length > 0) return 'Stage listings';
+  return plan.staged.length > 0 ? 'Open the listing workspace' : null;
+}
+
+/**
  * Repricing: Steam's rows are one `REPRICE` command, atomic like any other; CSFloat edits one
  * listing per call, so each of its rows is a batch of one and is refused or accepted alone.
  *

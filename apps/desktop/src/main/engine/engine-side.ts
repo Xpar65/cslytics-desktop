@@ -1,5 +1,5 @@
 import type { CredentialVault } from '@cslytics/ports';
-import type { ChangeNotification, EngineConnection, EngineStatus, HostPage } from '../../shared/api.js';
+import type { ChangeNotification, EngineConnection, EngineStatus, HostPage, SavedHost } from '../../shared/api.js';
 import type { PurgeOutcome, PurgeRequest } from '../runtime/account-clear.js';
 import type { SettingsStore } from '../settings-store.js';
 import type { LocalRuntimeTransport } from './local-runtime.js';
@@ -14,6 +14,11 @@ import { REMOTE_HOST_OWNS, RemoteHostTransport } from './remote-host.js';
  * No Electron here beyond what the local transport brings through its factory, so the shape is
  * plain: a token lives in the vault under `engine-host:<url>` (D2), a remote connection opens no
  * local record and takes no lock (D3), and the commands a host owns are refused by name (D5).
+ *
+ * The desktop remembers one host: the one it drives, or after *Use this computer* the one it last
+ * drove, kept as `saved` beside the local connection. The vault holds that host's token and no
+ * other, so connecting to a different address deletes the token of the one it replaces, and
+ * `forget` deletes both the saved host and its token.
  */
 
 export type EngineSideOptions = {
@@ -40,7 +45,10 @@ export type EngineSide = {
   /** The sentence a main-answered command gets in remote mode, or null when it may go ahead. */
   refusal(type: string): string | null;
   connect(request: { url: string; label: string; token: string }): Promise<EngineStatus>;
+  /** Back to the local engine, keeping the host it drove to connect to again. */
   disconnect(): Promise<EngineStatus>;
+  /** Deletes the saved host and its token. Refused while a host is the engine driven. */
+  forget(): Promise<EngineStatus>;
   restartWithPurge(request: PurgeRequest): Promise<PurgeOutcome>;
   pages(): Promise<HostPage[]>;
   /** A request to one of the host's own routes, with the token (plan D12). Refused with no host. */
@@ -63,6 +71,15 @@ export function normaliseUrl(url: string): string {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('An engine host URL starts with http:// or https://');
   if (parsed.search || parsed.hash) throw new Error('An engine host URL names a host and a port, nothing after them');
   return parsed.toString().replace(/\/+$/, '');
+}
+
+/** The vault key of a stored address, or null for one a hand-edited file left unreadable. */
+function tokenKeyOf(url: string): string | null {
+  try {
+    return hostTokenKey(url);
+  } catch {
+    return null;
+  }
 }
 
 export function createEngineSide(options: EngineSideOptions): EngineSide {
@@ -94,8 +111,16 @@ export function createEngineSide(options: EngineSideOptions): EngineSide {
     remote.start();
   };
 
+  /** The one host this desktop remembers: the one it drives, or the one kept after it went back to local. */
+  const remembered = (): SavedHost | null => {
+    if (connection.kind === 'remote') return { url: connection.url, label: connection.label };
+    return connection.saved ?? null;
+  };
+
   const status = (): EngineStatus => {
-    if (connection.kind === 'local' || !remote) return { kind: 'local', desktopVersion: options.desktopVersion };
+    if (connection.kind === 'local' || !remote) {
+      return { kind: 'local', desktopVersion: options.desktopVersion, saved: connection.kind === 'local' ? connection.saved ?? null : null };
+    }
     const state = remote.state();
     return {
       kind: 'remote',
@@ -150,16 +175,31 @@ export function createEngineSide(options: EngineSideOptions): EngineSide {
         await options.vault.set(key, token);
       }
       const label = request.label.trim() || new URL(url).host;
+      const replaced = remembered();
       await stopCurrent();
       connection = options.settings.writeEngine({ kind: 'remote', url, label }).engine;
+      // The vault keeps the token of the one host remembered; the host this one replaces loses its.
+      const replacedKey = replaced ? tokenKeyOf(replaced.url) : null;
+      if (replacedKey !== null && replacedKey !== key) {
+        await options.vault.delete(replacedKey).catch((error: unknown) => log(`engine host: the replaced host's token was not deleted: ${String(error)}`));
+      }
       await startRemote(url);
       options.onHostState();
       return status();
     },
     async disconnect() {
+      const saved = remembered();
       await stopCurrent();
-      connection = options.settings.writeEngine({ kind: 'local' }).engine;
+      connection = options.settings.writeEngine(saved ? { kind: 'local', saved } : { kind: 'local' }).engine;
       startLocal();
+      options.onHostState();
+      return status();
+    },
+    async forget() {
+      if (connection.kind === 'remote') throw new Error('Switch to the engine on this computer before deleting the host.');
+      const key = connection.saved ? tokenKeyOf(connection.saved.url) : null;
+      if (key !== null) await options.vault.delete(key);
+      connection = options.settings.writeEngine({ kind: 'local' }).engine;
       options.onHostState();
       return status();
     },

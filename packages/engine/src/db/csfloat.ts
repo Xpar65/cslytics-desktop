@@ -128,8 +128,47 @@ const CONTRACT_SELECT = `SELECT v.account_id, v.order_id, v.venue_order_id AS li
 const BUY_ORDER_SELECT = `SELECT v.account_id, v.order_id, v.hash_name, v.price_cents, v.quantity, v.filled AS bought, s.properties_json, s.created_at,
     v.first_seen_obs, v.last_seen_obs
   FROM venue_order v JOIN csfloat_order s ON s.account_id=v.account_id AND s.order_id=v.order_id`;
-/** A CSFloat row the last complete walk of its book showed. */
-const IN_BOOK = 'v.first_seen_obs IS NOT NULL AND v.gone_obs IS NULL';
+/**
+ * A CSFloat row the last complete walk of its book showed: the one book that confers authority over a listing (`inStall`,
+ * edit admission). Over a `venue_order` aliased `v`; `csfloat.page` asks it of its listings book too.
+ */
+export const CSFLOAT_IN_BOOK_SQL = 'v.first_seen_obs IS NOT NULL AND v.gone_obs IS NULL';
+const IN_BOOK = CSFLOAT_IN_BOOK_SQL;
+/** A trade as `csfloat_trade.data_json` keeps it: the venue's fields, less the buyer's token and the listing's raw body. */
+function storedTradeJson(trade: CsfloatTrade): string {
+  const { tradeToken: _token, listing, ...fields } = trade;
+  const safe: StoredCsfloatTrade = { ...fields, listing: { ...listing, raw: null } };
+  return JSON.stringify(safe);
+}
+/**
+ * What `tradeUnchanged` compares a read against, one primary-key lookup a trade: the stored trade and the listing it
+ * carries as the record states it. Registered in `tests/unit/query-plans.registry.ts`, word for word.
+ */
+const STORED_TRADE_SQL = `SELECT t.state_word, t.offer_id, t.local_id, t.data_json, v.state AS contract_state, v.price_cents AS contract_price, x.state_word AS contract_word
+  FROM csfloat_trade t LEFT JOIN venue_order v ON v.account_id=t.account_id AND v.order_id=t.listing_id AND v.venue='csfloat' AND v.side='SELL'
+  LEFT JOIN csfloat_order x ON x.account_id=t.account_id AND x.order_id=t.listing_id
+  WHERE t.account_id=? AND t.trade_id=?`;
+type StoredTradeCheck = { state_word: string; offer_id: string | null; local_id: string | null; data_json: string;
+  contract_state: string | null; contract_price: number | null; contract_word: string | null };
+/**
+ * What `contractUnchanged` compares a stall walk's read of a listing against, one primary-key lookup a listing: the
+ * parent row, its book marks and its satellite. Registered in `tests/unit/query-plans.registry.ts`, word for word.
+ */
+const STORED_CONTRACT_SQL = `SELECT v.local_id, v.asset_id, v.hash_name, v.price_cents, v.state, v.confidence, v.ended_at, v.end_reason, v.end_evidence,
+    v.first_seen_obs, v.gone_obs, x.type, x.state_word, x.item_json, x.created_at
+  FROM venue_order v JOIN csfloat_order x ON x.account_id=v.account_id AND x.order_id=v.order_id
+  WHERE v.account_id=? AND v.order_id=? AND v.venue='csfloat' AND v.side='SELL'`;
+/** What `buyOrderUnchanged` compares a buy-order walk's read against, one primary-key lookup an order. Registered word for word. */
+const STORED_BUY_ORDER_SQL = `SELECT v.hash_name, v.price_cents, v.quantity, v.filled, v.state, v.confidence, v.ended_at, v.end_reason, v.end_evidence,
+    v.first_seen_obs, v.gone_obs, s.properties_json, s.created_at
+  FROM venue_order v JOIN csfloat_order s ON s.account_id=v.account_id AND s.order_id=v.order_id
+  WHERE v.account_id=? AND v.order_id=? AND v.venue='csfloat' AND v.side='BUY'`;
+type StoredBuyOrder = { hash_name: string | null; price_cents: number | null; quantity: number; filled: number | null; state: string; confidence: string;
+  ended_at: string | null; end_reason: string | null; end_evidence: number | null; first_seen_obs: number | null; gone_obs: number | null;
+  properties_json: string | null; created_at: string | null };
+type StoredContract = { local_id: string | null; asset_id: string | null; hash_name: string | null; price_cents: number | null; state: string; confidence: string;
+  ended_at: string | null; end_reason: string | null; end_evidence: number | null; first_seen_obs: number | null; gone_obs: number | null;
+  type: string; state_word: string; item_json: string; created_at: string | null };
 
 /**
  * The CSFloat side of the one order table (consolidation plan D4): every advertisement and buy
@@ -332,12 +371,21 @@ export class CsfloatStore {
     const { state, confidence } = this.listingState(accountId, listing.listingId, listing.state);
     const localId = this.associate(accountId, listing.item);
     const ended = state.startsWith('ENDED_');
+    // A listing ends once: when a read first shows it ended, that read's time and that read. A later read of an
+    // ended listing (every walk that writes its sale) moves neither, and one that states another ending (a sale
+    // refunded) records its reason and evidence and keeps the time. Every such read used to stamp the end with its
+    // own time, so a listing sold in October read as ended on the day of the latest walk (2026-11-20, CSF-80).
     this.db.statement(`INSERT INTO venue_order(account_id, order_id, venue, side, local_id, asset_id, hash_name, venue_order_id, price_cents, currency,
         state, confidence, opened_at, ended_at, end_reason, end_evidence)
       VALUES (?, ?, 'csfloat', 'SELL', ?, ?, ?, ?, ?, ${CSFLOAT_CURRENCY}, ?, ?, COALESCE(NULLIF(?, ''), (SELECT finished_at FROM observation WHERE id=?)), ?, ?, ?)
       ON CONFLICT(account_id, order_id) DO UPDATE SET local_id=COALESCE(excluded.local_id, venue_order.local_id), asset_id=excluded.asset_id,
         hash_name=excluded.hash_name, price_cents=excluded.price_cents, state=excluded.state, confidence=excluded.confidence,
-        ended_at=excluded.ended_at, end_reason=excluded.end_reason, end_evidence=excluded.end_evidence`)
+        ended_at=CASE WHEN excluded.ended_at IS NULL THEN NULL
+          WHEN venue_order.state LIKE 'ENDED_%' AND venue_order.ended_at IS NOT NULL THEN venue_order.ended_at ELSE excluded.ended_at END,
+        end_reason=CASE WHEN excluded.ended_at IS NOT NULL AND venue_order.state=excluded.state AND venue_order.ended_at IS NOT NULL
+          THEN venue_order.end_reason ELSE excluded.end_reason END,
+        end_evidence=CASE WHEN excluded.ended_at IS NOT NULL AND venue_order.state=excluded.state AND venue_order.ended_at IS NOT NULL
+          THEN venue_order.end_evidence ELSE excluded.end_evidence END`)
       .run(accountId, listing.listingId, localId, listing.item.assetId, listing.item.marketHashName, listing.listingId, listing.priceCents,
         state, confidence, listing.createdAt, observationId,
         ended ? this.db.observation(accountId, observationId)?.finished_at ?? null : null, ended ? `CSFloat reports the listing ${listing.state}` : null, ended ? observationId : null);
@@ -357,16 +405,76 @@ export class CsfloatStore {
    */
   observeStall(accountId: string, observationId: number, listings: readonly CsfloatListing[]): void {
     const seen = new Set(listings.map((listing) => listing.listingId));
+    let gone = 0;
     for (const row of this.db.raw().prepare(`SELECT order_id, venue_order_id FROM venue_order v WHERE v.account_id=? AND v.venue='csfloat' AND v.side='SELL' AND ${IN_BOOK}`)
       .all(accountId) as Array<{ order_id: string; venue_order_id: string }>) {
-      if (!seen.has(row.venue_order_id)) this.db.raw().prepare('UPDATE venue_order SET gone_obs=? WHERE account_id=? AND order_id=?').run(observationId, accountId, row.order_id);
+      if (seen.has(row.venue_order_id)) continue;
+      this.db.raw().prepare('UPDATE venue_order SET gone_obs=? WHERE account_id=? AND order_id=?').run(observationId, accountId, row.order_id);
+      gone += 1;
     }
+    // A listing the record already states as the walk read it, on the book, is only seen again: it
+    // names this walk and nothing else is written. On a stall of 600 listings every walk used to
+    // rewrite all 600 and move the order book's revision (measured 2026-11-20).
+    let changed = gone;
     for (const listing of listings) {
+      // A walk an answer holds back never names itself on the listing, even where the two agree:
+      // it goes on to `publishContract`, which states nothing for it.
+      if (this.contractUnchanged(accountId, listing) && !this.heldByAnswer(accountId, listing, observationId)) {
+        this.sawContract(accountId, listing.listingId, observationId);
+        continue;
+      }
       if (!this.publishContract(accountId, listing, observationId)) continue;
       this.db.raw().prepare(`UPDATE venue_order SET first_seen_obs=COALESCE(first_seen_obs, ?), last_seen_obs=?, gone_obs=NULL WHERE account_id=? AND order_id=?`)
         .run(observationId, observationId, accountId, listing.listingId);
+      changed += 1;
     }
-    this.db.touch(accountId, 'venue_order');
+    if (gone > 0) this.db.touch(accountId, 'venue_order', gone);
+    if (changed === 0) this.db.saw(accountId, 'venue_order');
+  }
+
+  /**
+   * Whether a read is one the last answer to a reprice of the listing holds back: it shows the
+   * listing up and began at or before the moment that answer returned, no more than
+   * `CSFLOAT_ANSWER_GUARD_MS` before it, so it may have read the listing before the change
+   * (`publishContract` holds the same rule for what it states). Such a read marks nothing seen.
+   */
+  private heldByAnswer(accountId: string, listing: CsfloatListing, observationId: number): boolean {
+    if (listing.state !== 'listed') return false;
+    const answer = this.lastAnswer(accountId, listing.listingId);
+    const read = answer ? this.db.observation(accountId, observationId) : undefined;
+    if (!answer || !read || isAnswerObservation(read)) return false;
+    const lead = Date.parse(answer.returned_at) - Date.parse(read.started_at);
+    return lead >= 0 && lead <= CSFLOAT_ANSWER_GUARD_MS;
+  }
+
+  /**
+   * Whether a complete stall walk's read of a listing would change nothing the record holds: it is
+   * on the book already, and `publishContract` would write every column as it stands, the holding it
+   * names included (an association that finds none keeps the old one, as the write does). Never the
+   * walk's own marks, `last_seen_obs` and the read that last stated it, which `sawContract` moves.
+   */
+  contractUnchanged(accountId: string, listing: CsfloatListing): boolean {
+    const stored = this.db.statement(STORED_CONTRACT_SQL).get(accountId, listing.listingId) as StoredContract | undefined;
+    if (!stored || stored.first_seen_obs === null || stored.gone_obs !== null) return false;
+    const { state, confidence } = this.listingState(accountId, listing.listingId, listing.state);
+    const ended = state.startsWith('ENDED_');
+    if (stored.state !== state || stored.confidence !== confidence || stored.asset_id !== listing.item.assetId
+      || stored.hash_name !== listing.item.marketHashName || stored.price_cents !== listing.priceCents) return false;
+    if (ended ? stored.ended_at === null : stored.ended_at !== null || stored.end_reason !== null || stored.end_evidence !== null) return false;
+    if (stored.type !== listing.type || stored.state_word !== listing.state || stored.item_json !== JSON.stringify(listing.item)) return false;
+    if (listing.createdAt && stored.created_at !== listing.createdAt) return false;
+    const localId = this.associate(accountId, listing.item);
+    return localId === null || localId === stored.local_id;
+  }
+
+  /**
+   * A complete stall walk showed a listing as the record states it: the listing names that walk as
+   * the last that showed it (`last_seen_obs`) and as the read that last stated it (`csfloat_order`
+   * `observation_id`), which an edit is admitted and proved on (CSF-57). No revision moves.
+   */
+  sawContract(accountId: string, listingId: string, observationId: number): void {
+    this.db.statement('UPDATE venue_order SET last_seen_obs=? WHERE account_id=? AND order_id=?').run(observationId, accountId, listingId);
+    this.db.statement('UPDATE csfloat_order SET observation_id=? WHERE account_id=? AND order_id=?').run(observationId, accountId, listingId);
   }
   /**
    * One complete walk of the buy-order book: every order it showed, and every order it no longer
@@ -377,8 +485,10 @@ export class CsfloatStore {
   observeBuyOrders(accountId: string, observationId: number, orders: readonly CsfloatBuyOrder[], now: string): void {
     const seen = new Set(orders.map((order) => order.orderId));
     const open = this.db.raw().prepare(`SELECT * FROM venue_order v WHERE v.account_id=? AND v.venue='csfloat' AND v.side='BUY' AND ${IN_BOOK}`).all(accountId) as VenueOrderRow[];
+    let changed = 0;
     for (const row of open) {
       if (seen.has(row.venue_order_id!)) continue;
+      changed += 1;
       const ours = this.db.raw().prepare(`SELECT 1 FROM work_step WHERE account_id=? AND kind='CSFLOAT_BUY_ORDER_CANCEL' AND target_id=? AND action_id IS NOT NULL LIMIT 1`).get(accountId, row.venue_order_id);
       const filled = row.filled !== null && row.filled >= row.quantity;
       const [state, confidence, reason]: [OrderState, OrderConfidence, string] = ours ? ['ENDED_CANCELLED_BY_US', 'proven', 'Gone from the book after a cancel of ours']
@@ -396,19 +506,77 @@ export class CsfloatStore {
     const satellite = this.db.raw().prepare(`INSERT INTO csfloat_order(account_id, order_id, properties_json, created_at) VALUES (?, ?, ?, ?)
       ON CONFLICT(account_id, order_id) DO UPDATE SET properties_json=excluded.properties_json, created_at=excluded.created_at`);
     for (const order of orders) {
+      // An order the record already states as the book showed it names this walk, which an edit's admission reads
+      // (`csfloat-buying.ts`, `last_seen_obs`), and nothing else is written.
+      if (this.buyOrderUnchanged(accountId, order)) {
+        this.db.statement('UPDATE venue_order SET last_seen_obs=? WHERE account_id=? AND order_id=?').run(observationId, accountId, order.orderId);
+        continue;
+      }
       parent.run(accountId, order.orderId, order.marketHashName, order.orderId, order.priceCents, order.quantity, order.bought, order.createdAt, now, observationId, observationId);
       satellite.run(accountId, order.orderId, order.properties === null ? null : JSON.stringify(order.properties), order.createdAt || null);
+      changed += 1;
     }
-    this.db.touch(accountId, 'venue_order');
+    if (changed > 0) this.db.touch(accountId, 'venue_order', changed);
+    else this.db.saw(accountId, 'venue_order');
   }
+
+  /**
+   * Whether a complete walk's read of a buy order changes nothing the record holds: the order is on the book, open,
+   * at these terms and this count, with these properties. Never `last_seen_obs`. Public so a saboteur's store can judge
+   * every order changed.
+   */
+  buyOrderUnchanged(accountId: string, order: CsfloatBuyOrder): boolean {
+    const stored = this.db.statement(STORED_BUY_ORDER_SQL).get(accountId, order.orderId) as StoredBuyOrder | undefined;
+    return stored !== undefined && stored.first_seen_obs !== null && stored.gone_obs === null && stored.state === 'OPEN' && stored.confidence === 'proven'
+      && stored.hash_name === order.marketHashName && stored.price_cents === order.priceCents && stored.quantity === order.quantity
+      && stored.filled === order.bought && stored.ended_at === null && stored.end_reason === null && stored.end_evidence === null
+      && stored.properties_json === (order.properties === null ? null : JSON.stringify(order.properties)) && stored.created_at === (order.createdAt || null);
+  }
+  /**
+   * One trade as a read stated it, written whole, and its listing published beside it when the sale is ours. The sales
+   * book's revision (`csfloat_trade`, which `csfloat.page` binds its `sales` cursor to) moves when the trade's own row
+   * changed: a trade written again only to state its listing anew (`tradeUnchanged`) is a sighting of it.
+   */
   publishTrade(accountId: string, trade: CsfloatTrade, observationId: number): void {
-    const { tradeToken: _token, listing, ...fields } = trade;
-    const safe: StoredCsfloatTrade = { ...fields, listing: { ...listing, raw: null } };
+    const { listing } = trade;
+    const stored = this.db.statement(STORED_TRADE_SQL).get(accountId, trade.tradeId) as StoredTradeCheck | undefined;
+    const localId = this.associate(accountId, listing.item);
+    const json = storedTradeJson(trade);
     this.db.statement(`INSERT INTO csfloat_trade(account_id,trade_id,listing_id,asset_id,local_id,state_word,seller_steam_id,data_json,observation_id,offer_id)
       VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account_id,trade_id) DO UPDATE SET local_id=COALESCE(excluded.local_id,csfloat_trade.local_id),
       state_word=excluded.state_word,data_json=excluded.data_json,observation_id=excluded.observation_id,offer_id=excluded.offer_id`)
-      .run(accountId,trade.tradeId,trade.listingId,listing.item.assetId,this.associate(accountId,listing.item),trade.state,trade.sellerSteamId,JSON.stringify(safe),observationId,trade.offerId);
+      .run(accountId,trade.tradeId,trade.listingId,listing.item.assetId,localId,trade.state,trade.sellerSteamId,json,observationId,trade.offerId);
+    const same = stored !== undefined && stored.state_word === trade.state && stored.offer_id === trade.offerId && stored.data_json === json
+      && (localId === null || localId === stored.local_id);
+    if (same) this.db.saw(accountId, 'csfloat_trade');
+    else this.db.touch(accountId, 'csfloat_trade');
     if (this.db.account(accountId)?.steam_id64 === trade.sellerSteamId) this.publishContract(accountId,listing,observationId);
+  }
+  /**
+   * Whether `publishTrade` would write nothing new for this read of a trade: its row already holds the venue's word,
+   * the offer, every venue field as stored (`data_json`, which is the venue's own body less the buyer's token and the
+   * listing's raw body, so nothing in it is a read's own clock) and the item it resolves to; and, for a sale of ours,
+   * the record states its listing in the sale's word, at its price and in the state that word means. A listing a
+   * later read stated otherwise (a stall read that raced the sale) is published again, as it always was.
+   */
+  tradeUnchanged(accountId: string, trade: CsfloatTrade): boolean {
+    const stored = this.db.statement(STORED_TRADE_SQL).get(accountId, trade.tradeId) as StoredTradeCheck | undefined;
+    if (!stored || stored.state_word !== trade.state || stored.offer_id !== trade.offerId || stored.data_json !== storedTradeJson(trade)) return false;
+    const localId = this.associate(accountId, trade.listing.item);
+    if (localId !== null && localId !== stored.local_id) return false;
+    if (this.db.account(accountId)?.steam_id64 !== trade.sellerSteamId) return true;
+    return stored.contract_word === trade.listing.state && stored.contract_price === trade.listing.priceCents
+      && stored.contract_state === this.listingState(accountId, trade.listing.listingId, trade.listing.state).state;
+  }
+  /**
+   * A read showed an unchanged trade: its row names that read and nothing else moves. A delivery is admitted and
+   * proved on the read the row names (`csfloat-delivery.ts` `queue`, `step`), and a host reads it as when the venue
+   * last showed the sale (`csfloat.page` `observedAt`), so it is the latest read even when nothing changed. No
+   * revision: the read changed nothing a cursor walks, and the walk's own observation is what freshness reads.
+   */
+  sawTrade(accountId: string, tradeId: string, observationId: number): void {
+    this.db.statement('UPDATE csfloat_trade SET observation_id=? WHERE account_id=? AND trade_id=?').run(observationId, accountId, tradeId);
+    this.db.saw(accountId, 'csfloat_trade');
   }
   /**
    * Names the create of ours that made a buy order on its row (`action_id`), so the book reads the

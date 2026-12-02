@@ -3,11 +3,12 @@ import type { InventoryFilter, InventoryGroupRow, PageEnvelope, SelectionSnapsho
 import { PagedRows } from '../../components/PagedRows.js';
 import { Badge, Button, Check, DetailView, Drawer, Empty, IconButton, Notice, Panel, Segmented, Thumbnail } from '../../components/ui.js';
 import { PageHeader } from '../../components/PageHeader.js';
+import { Tip } from '../../components/Tip.js';
 import { GroupBlock, WearRange } from '../../components/GroupBlock.js';
 import { CompactAccessories } from '../../components/AccessoryStrip.js';
 import { Icon } from '../../components/Icon.js';
 import { Avatar } from '../../components/Avatar.js';
-import { locationLabel, plural } from '../../lib/labels.js';
+import { locationLabel } from '../../lib/labels.js';
 import { busyKeysFromWork } from '../work/work-busy.js';
 import { useOpenWork } from '../work/WorkIndicator.js';
 import { chipsToFilter } from '../../components/filter-grammar.js';
@@ -128,6 +129,13 @@ export function InventoryView({ accountIds, accounts = [], selection, onSelectio
   // whichever tab is open rather than a band that only this panel could show.
   const [catalogueUnreachable, setCatalogueUnreachable] = useState(false);
   const [selecting, setSelecting] = useState(false);
+  /**
+   * The selection the last Select all made, and which button made it. While the selection is still
+   * that one object, the button that made it reads *Unselect all*; a tick, an untick, a send from the
+   * listing workspace or a new filter makes a different selection or asks a different question, and
+   * the button offers Select all again.
+   */
+  const [selectedAll, setSelectedAll] = useState<{ selection: InventorySelection; by: string } | null>(null);
   const [groupSort, setGroupSort] = useState<GroupSort>('name');
   const [groupDirection, setGroupDirection] = useState<SortDirection>('asc');
   const [tileSort, setTileSort] = useState<TileSort>('name');
@@ -258,12 +266,14 @@ export function InventoryView({ accountIds, accounts = [], selection, onSelectio
    * Freeze everything these filters match as a selection the engine holds.
    *
    * Select all comes here on its own when the set is larger than this screen can tick. The engine
-   * keeps the manifest and the inspector acts on it; the list does not try to paint it.
+   * keeps the manifest and the inspector acts on it; the list does not try to paint it. The count is
+   * the inspector's to say, and the header's *Frozen selection* badge says why it is frozen.
    */
-  async function freezeMatching(applied: Record<string, unknown>): Promise<void> {
+  async function freezeMatching(applied: Record<string, unknown>, by: string): Promise<void> {
     const manifest = await window.trading.invoke({ type: 'selection.matching', accountIds: queryScope.split('\0'), filter: applied }) as SelectionSnapshot;
-    onSelection({ rows: {}, manifest });
-    setMessage({ tone: 'success', title: `${plural(manifest.counts.quantity, 'item')} selected`, detail: `That is more than the ${HIGHLIGHT_CAP.toLocaleString()} this screen can highlight, so the selection is held as a frozen set: a later inventory change will not silently add to it.` });
+    const next: InventorySelection = { rows: {}, manifest };
+    onSelection(next);
+    setSelectedAll({ selection: next, by });
   }
 
   /**
@@ -272,11 +282,12 @@ export function InventoryView({ accountIds, accounts = [], selection, onSelectio
    * With no filters applied that is everything in scope. Highlighting needs the rows themselves,
    * and only a bounded set of them, so above `HIGHLIGHT_CAP` the same filters are frozen as a
    * manifest instead (`freezeMatching`): the selection still holds every match, it just is not
-   * painted row by row.
+   * painted row by row. The button spins while it works and the inspector counts what it took, so
+   * success says nothing more; only an empty match or a failure raises a notice.
    */
-  async function selectFiltered(extra?: Record<string, unknown>) {
+  async function selectFiltered(by: string, extra?: Record<string, unknown>) {
     setSelecting(true);
-    setMessage({ tone: 'info', title: 'Selecting…' });
+    setMessage(null);
     try {
       // Display items are never selected in bulk: nothing could be done to them, and a frozen
       // manifest is never painted, so the engine leaves them out too (`excludeDisplayOnly`).
@@ -301,7 +312,7 @@ export function InventoryView({ accountIds, accounts = [], selection, onSelectio
           || collected.length + envelope.rows.length > HIGHLIGHT_CAP
           || (collected.length + envelope.rows.length >= HIGHLIGHT_CAP && envelope.hasNext);
         if (overCap) {
-          await freezeMatching(applied);
+          await freezeMatching(applied, by);
           return;
         }
         collected.push(...envelope.rows.filter((row) => !isDisplayOnly(row)));
@@ -316,8 +327,8 @@ export function InventoryView({ accountIds, accounts = [], selection, onSelectio
       }
       const next = withPage(collected);
       onSelection(next);
+      setSelectedAll({ selection: next, by });
       setSubject(collected[0] ?? null);
-      setMessage({ tone: 'success', title: `${plural(selectionQuantity(next), 'item')} selected` });
     } catch (error) {
       setMessage({ tone: 'error', title: 'Could not select', detail: error instanceof Error ? error.message : String(error) });
     } finally {
@@ -326,11 +337,21 @@ export function InventoryView({ accountIds, accounts = [], selection, onSelectio
   }
 
   const hasFilter = chips.length > 0;
+  function clearSelection(): void {
+    onSelection(emptyInventorySelection());
+    setSubject(null);
+    setMessage(null);
+  }
+  // Which Select all made the selection, when it is still the one it made. The view is part of the
+  // key, because the same button under another search or scope would select something else.
+  const viewKey = `${queryScope}\0${filterKey}`;
+  const madeBy = selectedAll && selectedAll.selection === selection ? selectedAll.by : null;
+  const allBy = `all\0${viewKey}`;
   // One Select all, on the list's own header: it takes whatever the search and filters leave, and
-  // everything in scope when nothing is applied.
-  const selectAll = (
-    <Button size="sm" icon="list-checks" loading={selecting} onClick={() => void selectFiltered()} title={hasFilter ? 'Selects every item that matches the current search and filters.' : 'Selects every item in view.'}>Select all</Button>
-  );
+  // everything in scope when nothing is applied. Once pressed it reads Unselect all.
+  const selectAll = madeBy === allBy
+    ? <Button size="sm" icon="x" onClick={clearSelection} title="Clears the selection Select all made.">Unselect all</Button>
+    : <Button size="sm" icon="list-checks" loading={selecting} onClick={() => void selectFiltered(allBy)} title={hasFilter ? 'Selects every item that matches the current search and filters.' : 'Selects every item in view.'}>Select all</Button>;
 
   function openDetail(row: NamedItem): void {
     setDetail({ row, data: null, loading: true });
@@ -379,7 +400,11 @@ export function InventoryView({ accountIds, accounts = [], selection, onSelectio
 
   return <Panel className="enter">
     <PageHeader
-      badge={selection.manifest ? <Badge tone="accent" icon="lock">Frozen selection</Badge> : null}
+      badge={selection.manifest ? (
+        <Tip content={`More than the ${HIGHLIGHT_CAP.toLocaleString()} items this screen can highlight, so the selection is held as a frozen set: a later inventory change will not silently add to it.`}>
+          <Badge tone="accent" icon="lock">Frozen selection</Badge>
+        </Tip>
+      ) : null}
       actions={<>
         <Segmented
           label="Inventory view"
@@ -387,7 +412,7 @@ export function InventoryView({ accountIds, accounts = [], selection, onSelectio
           options={[{ id: 'grouped', label: 'Grouped', icon: 'layers' }, { id: 'tiles', label: 'Tiles', icon: 'dashboard' }]}
           onChange={(next) => { setView(next); localStorage.setItem('cslytics.inventory.view', next); }}
         />
-        <Button size="sm" variant="ghost" icon="x" disabled={count === 0} onClick={() => { onSelection(emptyInventorySelection()); setSubject(null); setMessage(null); }}>Clear selection</Button>
+        <Button size="sm" variant="ghost" icon="x" disabled={count === 0} onClick={clearSelection}>Clear selection</Button>
       </>}
     />
     {message ? (
@@ -441,6 +466,9 @@ export function InventoryView({ accountIds, accounts = [], selection, onSelectio
             const groupName = isStorageUnit(group) ? unitGroupName(group.quantity) : group.name;
             // A display item keeps its place and its counts, but offers nothing to select.
             const display = isDisplayOnly(group);
+            // The group's Select all reaches every account in scope that holds the kind, so each of
+            // those groups reads Unselect all after it.
+            const groupBy = `group\0${group.matchKey}\0${viewKey}`;
             return (
               <GroupBlock
                 name={groupName}
@@ -466,7 +494,9 @@ export function InventoryView({ accountIds, accounts = [], selection, onSelectio
                   <span className="count-chip" title="Total quantity in this group"><Icon name="layers" size={11} />{group.quantity.toLocaleString()}</span>
                   {selectedQty > 0 ? <span className="count-chip" data-tone="accent" title="Selected in this group">{selectedQty.toLocaleString()} selected</span> : null}
                 </>}
-                actions={display ? undefined : <Button size="sm" variant="subtle" icon="list-checks" disabled={selecting} aria-label={`Select all ${groupName}`} onClick={(event) => { event.stopPropagation(); void selectFiltered({ matchKeys: [group.matchKey] }); }}>Select all</Button>}
+                actions={display ? undefined : madeBy === groupBy
+                  ? <Button size="sm" variant="subtle" icon="x" aria-label={`Unselect all ${groupName}`} onClick={(event) => { event.stopPropagation(); clearSelection(); }}>Unselect all</Button>
+                  : <Button size="sm" variant="subtle" icon="list-checks" disabled={selecting} aria-label={`Select all ${groupName}`} onClick={(event) => { event.stopPropagation(); void selectFiltered(groupBy, { matchKeys: [group.matchKey] }); }}>Select all</Button>}
               >
                 <GroupItems
                   key={`${group.accountId}:${group.matchKey}`}

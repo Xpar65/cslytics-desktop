@@ -2,7 +2,6 @@ import type {
   AccountId,
   AccountOrderBook,
   Ambiguous,
-  BillingAddress,
   BuyOrderId,
   BuyOrderRequest,
   BuyOrderStatus,
@@ -16,7 +15,6 @@ import type {
   MyHistoryPage,
   SteamAuthPort,
   SteamMarketPort,
-  TaxRate,
   Wallet
 } from '@cslytics/ports';
 import { MARKET_ACTION_TIMEOUT_MS, listingPriceChangeAnswer } from '@cslytics/ports';
@@ -336,28 +334,6 @@ export class SteamMarketAdapter implements SteamMarketPort {
       quantity: Number(raw.quantity ?? 0),
       quantityRemaining: Number(raw.quantity_remaining ?? 0)
     };
-  }
-
-  async getTradeFeeTaxRate(accountId: AccountId, billing: BillingAddress): Promise<TaxRate> {
-    const session = await this.auth.getWebSession(accountId);
-    const query = new URLSearchParams({ sessionid: session.sessionId, appid: '730', billing_state: billing.state });
-    optionalQuery(query, 'billing_country', billing.country);
-    optionalQuery(query, 'billing_city', billing.city);
-    optionalQuery(query, 'billing_postal_code', billing.postalCode);
-    const response = await this.requestWithSession(session.cookies, `${MARKET_BASE}/gettradefeetaxrate/?${query}`, {
-      headers: { Referer: `${MARKET_BASE}/` }
-    });
-    const raw = await parseJson(response);
-    // Live on 2026-10-11 every answer was `{"success":false,"tradefee_addtax":0,"tradefee_taxrate":0}`,
-    // on a US and an AU wallet, with and without a billing country and postcode
-    // (fixtures/steam/contracts/gettradefeetaxrate.json). `success` is not the verdict; the two
-    // tax fields are, so a body that carries them is Steam's answer. Only a body without them is
-    // malformed. Requiring `success: true`, as the 2026-09-07 example did, refused every buy order.
-    const rate = Number(raw?.tradefee_taxrate);
-    if (!response.ok || raw?.tradefee_addtax === undefined || !Number.isFinite(rate)) {
-      throw new Error(`gettradefeetaxrate failed: HTTP ${response.status}`);
-    }
-    return { addTax: Boolean(Number(raw.tradefee_addtax)), rate };
   }
 
   async getWallet(accountId: AccountId): Promise<Wallet> {
@@ -784,8 +760,4 @@ function array(value: unknown): any[] {
 
 function optional(target: Record<string, string | number>, key: string, value: string | undefined): void {
   if (value !== undefined) target[key] = value;
-}
-
-function optionalQuery(target: URLSearchParams, key: string, value: string | undefined): void {
-  if (value !== undefined) target.set(key, value);
 }

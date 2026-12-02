@@ -141,6 +141,13 @@ export type AccountHoldings = {
   awaitingConfirmationReceiveCents: number;
   /** Buyer-side money in buy orders Steam showed as active. */
   buyOrderOpenCents: number;
+  /**
+   * The CSFloat side of the market, in CSFloat's currency (US dollars) whatever the Steam wallet's,
+   * from the last complete walk of each book. `listedCents` is what the listings ask, the buyer
+   * price CSFloat named, before its fee; `buyOrderOpenCents` is each open order's price times what
+   * it still asks for (`quantity - bought`). Neither is ever added to a Steam figure.
+   */
+  csfloatMarket: { listedCents: number; buyOrderOpenCents: number };
   counts: {
     itemsMain: number;
     itemsCrated: number;
@@ -160,6 +167,8 @@ export type AccountHoldings = {
     buyOrdersActive: number;
     /** Open orders in the account's own CSFloat book. A count, so it needs no currency. */
     csfloatBuyOrdersActive: number;
+    /** Listings in the account's own CSFloat stall, as its last complete walk showed it. */
+    csfloatListingsActive: number;
     storageUnits: number;
     storedItems: number;
   };
@@ -190,7 +199,8 @@ export class EngineViews {
     private readonly now: () => string = () => new Date().toISOString(),
     private readonly buyOrderAdmission?: BuyOrderAdmission
   ) {}
-  csfloatPage(accountId: string, book: CsfloatBook, cursor?: string) { return pageCsfloat(this.database,accountId,book,cursor); }
+  /** One page of a CSFloat book; `states`, for the sales and listings books, keeps the rows in those of the venue's words. */
+  csfloatPage(accountId: string, book: CsfloatBook, cursor?: string, states?: readonly string[]) { return pageCsfloat(this.database,accountId,book,cursor,states); }
   csfloatOverview(accountId: string) { return csfloatOverview(this.database,accountId); }
   /** Can these items be listed on CSFloat? `unknown` is not a refusal, and `absent` is a complete read without them. */
   csfloatEligibility(accountId: string, localIds: readonly string[]): CsfloatEligibility[] {
@@ -426,9 +436,14 @@ export class EngineViews {
       SELECT COUNT(*) AS count, COALESCE(SUM(price_cents * (quantity - filled)), 0) AS open
       FROM venue_order WHERE account_id=? AND venue='steam' AND side='BUY' AND first_seen_obs IS NOT NULL AND state NOT LIKE 'ENDED_%'
     `).get(accountId) as { count: number; open: number };
-    // Counted beside Steam's, never summed into its money: a CSFloat order is US dollars.
-    const csfloatBuyOrders = raw.prepare(`SELECT COUNT(*) AS count FROM venue_order WHERE account_id=? AND venue='csfloat' AND side='BUY'
-      AND first_seen_obs IS NOT NULL AND gone_obs IS NULL`).get(accountId) as { count: number };
+    // Counted beside Steam's, never summed into its money: a CSFloat order is US dollars. One pass
+    // over both sides of the account's CSFloat book, each row as its last complete walk showed it.
+    const csfloatBook = raw.prepare(`SELECT side, COUNT(*) AS count,
+        COALESCE(SUM(CASE WHEN side='SELL' THEN price_cents ELSE price_cents * MAX(quantity - COALESCE(filled, 0), 0) END), 0) AS cents
+      FROM venue_order WHERE account_id=? AND venue='csfloat' AND first_seen_obs IS NOT NULL AND gone_obs IS NULL
+      GROUP BY side`).all(accountId) as Array<{ side: string; count: number; cents: number }>;
+    const csfloatSide = (side: 'SELL' | 'BUY'): { count: number; cents: number } =>
+      csfloatBook.find((row) => row.side === side) ?? { count: 0, cents: 0 };
     // A balance `/me` did not name is unknown, not zero; an absent pending figure is nothing pending.
     const csfloat = new MarketplaceStore(this.database).currentStatus(accountId);
     const csfloatWallet: VenueWallet | null = csfloat && csfloat.available_cents !== null
@@ -488,6 +503,7 @@ export class EngineViews {
       onHoldReceiveCents: listing('ON_HOLD').receive,
       awaitingConfirmationReceiveCents: listing('PENDING_CONFIRMATION').receive,
       buyOrderOpenCents: buyOrders.open,
+      csfloatMarket: { listedCents: csfloatSide('SELL').cents, buyOrderOpenCents: csfloatSide('BUY').cents },
       counts: {
         itemsMain: located('MAIN'),
         itemsCrated: located('CASKET'),
@@ -500,7 +516,8 @@ export class EngineViews {
         listingsOnHold: listing('ON_HOLD').count,
         listingsAwaitingConfirmation: listing('PENDING_CONFIRMATION').count,
         buyOrdersActive: buyOrders.count,
-        csfloatBuyOrdersActive: csfloatBuyOrders.count,
+        csfloatBuyOrdersActive: csfloatSide('BUY').count,
+        csfloatListingsActive: csfloatSide('SELL').count,
         storageUnits: storage.units,
         storedItems: storage.stored
       },

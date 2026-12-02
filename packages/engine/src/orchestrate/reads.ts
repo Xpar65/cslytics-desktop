@@ -86,6 +86,14 @@ export const NEED_PRIORITIES: readonly NeedPriority[] = ['person', 'work', 'cade
  * began after this moment, for this asker.
  */
 export type Need = { ref: SurfaceRef; startedAfter: string; priority: NeedPriority };
+/**
+ * What a refresh asks for (`refreshNow`). Every field is optional and an empty set of them is *Refresh now* as a person
+ * presses it: every scope, walked as new, every hold lifted. `surfaces` keeps only those surfaces of the account's scopes
+ * (a storage unit's is `gc-casket`, a waiting listing's `csfloat-listing`); `maxAgeMs` lets a scope whose latest walk is
+ * complete and began within it answer without a walk; `unasked` reads the surfaces with a daily allowance as work;
+ * `contents: false` leaves the storage units out.
+ */
+export type RefreshOptions = { contents?: boolean; unasked?: boolean; surfaces?: readonly Surface[]; maxAgeMs?: number };
 
 /**
  * Why a need was not answered with an observation. `breaker`: the scope's breaker is open.
@@ -123,7 +131,18 @@ export interface Reading {
 
 /** What the window is told after a walk. Surfaces only — never rows (continuous freshness plan §4.5). */
 /** `surfaces` are the walks that changed something, and a per-order read with no walk of its own (`steam-buy-order-status`). */
-export type RefreshNotice = { accountId: AccountId; surfaces: readonly string[]; at: string };
+/**
+ * `rows` is a count, never the rows: how many rows of the record's paged tables changed that
+ * this notice is the first to cover (`ReadBroker.changedRows`). `0` says nothing a cursor-bound read of the walked
+ * surface's tables shows has changed since that surface's previous notice, by any writer, and nothing such a read of any
+ * surface shows changed while the walk ran and settled. Absent where the engine cannot know: a surface whose own rows are
+ * not counted (the wallet, the persona, CSFloat's status and inventory, the Community inventory), the first notice of a
+ * surface since the engine started, a per-order read, and a walk whose settle the account's holder (a convergence tick)
+ * runs after the notice, whose changes the account's next notice that followed its settle counts (N-FRESH-14). A notice is
+ * still sent after every complete walk, `0` or not:
+ * the walk itself is news to whoever shows when a surface was last read.
+ */
+export type RefreshNotice = { accountId: AccountId; surfaces: readonly string[]; at: string; rows?: number };
 
 /** Why an account is not currently refreshing, in the words the window shows, and every scope's state. */
 export type RefreshStatus = {
@@ -395,13 +414,23 @@ export class ReadBroker implements Reading {
    * a person, as a machine waking does: a person pressing Refresh asked for CSFloat's copy of the
    * inventory, a laptop lid opening did not, so that read keeps the spacing and the automatic share
    * the day's 120 reads are budgeted by, and is answered at once when it may not run (CSF-61).
+   *
+   * A caller that knows what it wants says so (N-READ-20). `surfaces` names the only surfaces of the account's scopes
+   * to read; `maxAgeMs` lets a scope whose latest walk is complete and began within that many milliseconds answer
+   * without a walk. A refresh that names surfaces lifts no hold but its own: each named scope's person need lifts that
+   * scope's hold as any person need does, and every other scope keeps its failure backoff, because a host refreshing
+   * the offers after a send has not looked at the rest. With neither, this is *Refresh now* as it always was: every
+   * scope, walked as new, every hold a person may lift lifted, whether or not `unasked` is set.
    */
-  async refreshNow(accountId: AccountId, options: { contents?: boolean; unasked?: boolean } = {}): Promise<readonly Surface[]> {
+  async refreshNow(accountId: AccountId, options: RefreshOptions = {}): Promise<readonly Surface[]> {
     await this.awaitHandshake(accountId);
     const account = this.account(accountId);
-    this.liftHolds(account);
-    const refs = this.scopes(accountId, this.demand(accountId)).filter((ref) => options.contents !== false || ref.surface !== 'gc-casket');
-    const startedAfter = this.context.now();
+    const named = options.surfaces === undefined ? undefined : new Set<Surface>(options.surfaces);
+    if (this.liftsEveryHold(options)) this.liftHolds(account);
+    const refs = this.scopes(accountId, this.demand(accountId))
+      .filter((ref) => options.contents !== false || ref.surface !== 'gc-casket')
+      .filter((ref) => !named || named.has(ref.surface));
+    const startedAfter = options.maxAgeMs === undefined ? this.context.now() : new Date(Date.parse(this.context.now()) - options.maxAgeMs).toISOString();
     const priorityOf = (ref: SurfaceRef): NeedPriority => (options.unasked && READ_BUDGETS[ref.surface] ? 'work' : 'person');
     const outcomes = await Promise.all(refs.map((ref) => this.need(accountId, { ref, startedAfter, priority: priorityOf(ref) })));
     return [...new Set(refs.filter((_, index) => outcomes[index]!.kind === 'observed').map((ref) => ref.surface))];
@@ -516,6 +545,14 @@ export class ReadBroker implements Reading {
   /** Whether a need lifts the hold on its scope: a person's does, as *Refresh now* always did. */
   protected lifts(need: Need): boolean {
     return need.priority === 'person';
+  }
+
+  /**
+   * Whether a refresh lifts every hold of the account: one that names no surfaces does, as *Refresh now* always did;
+   * one that names some leaves the others' backoff alone (N-READ-20). Isolated so a saboteur can lift them all.
+   */
+  protected liftsEveryHold(options: RefreshOptions): boolean {
+    return options.surfaces === undefined;
   }
 
   /**
@@ -782,6 +819,8 @@ export class ReadBroker implements Reading {
 
   private async runWalk(account: AccountEntry, scope: ScopeEntry, walk: Walk, lane: string): Promise<void> {
     const accountId = account.accountId;
+    // What the record's paged tables had counted when the walk began: its notice says how many rows changed since.
+    const began = this.context.database.changes(accountId);
     let result: WalkResult;
     try {
       result = await this.walk(accountId, scope.ref);
@@ -803,11 +842,14 @@ export class ReadBroker implements Reading {
       this.backoff.succeed(accountId, scope.name);
       scope.holdReason = undefined;
       if (account.held && account.held.reason !== 'blocked-elsewhere' && account.held.reason !== 'gc-disconnected') account.held = undefined;
+      // A holder (a convergence tick) settles the account when its hold ends, and `settled` answers at once meanwhile:
+      // then this walk's settle has not run when its notice goes out.
+      const settledFirst = !this.services.settle.held(accountId);
       await this.services.settle.settled(accountId);
       const observation = (result.observationId !== null ? this.context.database.observation(accountId, result.observationId) : undefined)
         ?? latestFor(this.context.database, accountId, scope.ref);
       for (const entry of [...walk.needs]) this.answer(scope, entry, observation ? { kind: 'observed', observation } : refused('incomplete'));
-      this.notify(accountId, [scope.ref.surface]);
+      this.notify(accountId, [scope.ref.surface], this.changedRows(accountId, scope.ref.surface, began, settledFirst));
       return;
     }
     breaker.failure();
@@ -1057,9 +1099,62 @@ export class ReadBroker implements Reading {
    * what keeps `read/views.ts` the only path data travels and makes a dropped notice cost one
    * stale second rather than a wrong screen (continuous freshness plan §4.5).
    */
-  protected notify(accountId: AccountId, surfaces: readonly Surface[]): void {
-    this.onChanged?.({ accountId, surfaces, at: this.context.now() });
+  protected notify(accountId: AccountId, surfaces: readonly Surface[], rows?: number): void {
+    this.onChanged?.({ accountId, surfaces, at: this.context.now(), ...(rows === undefined ? {} : { rows }) });
   }
+
+  /**
+   * How many rows a complete walk's notice covers (`RefreshNotice.rows`), counted by the stores that wrote them
+   * (`EngineDatabase.touch`), or `undefined` where the engine cannot know. Two parts, so that `0` is safe to act on:
+   *
+   * - the rows of the walked surface's own tables (`WALK_TABLES`) changed since that surface's previous notice, by any
+   *   writer: a Game Coordinator event writes holdings between inventory walks and sends no notice of its own, and a
+   *   command writes an order before the market walk that shows it; and
+   * - every counted row of the account changed while this walk ran and the settle after it, which can move work, orders
+   *   and holdings whatever was walked.
+   *
+   * A row of another surface's tables changed between walks (a timed settle, another walk) is that surface's next
+   * notice's to count.
+   *
+   * `settledFirst` is false when a holder had the account (`Settling.held`), so the walk's settle runs after its notice:
+   * that notice carries no count, because the engine cannot yet know what the settle will change, and the account's next
+   * notice whose settle did run counts every row changed since this walk began (`carried`). The notice is not held back
+   * for the settle: a holder is a convergence tick, which sends to a venue and waits on it, and a notice waiting on the
+   * tick would leave every reader on an old answer for that long. Isolated so a saboteur can count the walk alone, or
+   * nothing.
+   */
+  protected changedRows(accountId: AccountId, surface: Surface, began: ReadonlyMap<string, number>, settledFirst = true): number | undefined {
+    const own = WALK_TABLES[surface];
+    const now = this.context.database.changes(accountId);
+    const key = `${accountId}\u0000${surface}`;
+    const last = this.noticed.get(key);
+    this.noticed.set(key, now);
+    const carried = this.carried(accountId);
+    if (!settledFirst) {
+      this.carry.set(accountId, carried ? earlier(carried, began) : began);
+      return undefined;
+    }
+    this.carry.delete(accountId);
+    if (!own || !last) return undefined;
+    const since = carried ? earlier(carried, began) : began;
+    let rows = 0;
+    // Counts only grow, so the earlier of two readings is the smaller: a walk of the same surface that noticed while this
+    // one ran leaves this one's own rows counted from when it began.
+    for (const [table, count] of now) rows += count - (own.includes(table) ? Math.min(last.get(table) ?? 0, since.get(table) ?? 0) : since.get(table) ?? 0);
+    return rows;
+  }
+
+  /**
+   * What the paged tables had counted when the earliest walk began whose settle a holder ran after its notice, until a
+   * notice whose settle did run has counted from it. Isolated so a saboteur can forget the held settle.
+   */
+  protected carried(accountId: AccountId): ReadonlyMap<string, number> | undefined {
+    return this.carry.get(accountId);
+  }
+  /** Per account and surface, what the paged tables had counted at the surface's last notice (`changedRows`). */
+  private readonly noticed = new Map<string, ReadonlyMap<string, number>>();
+  /** Per account, the counts a held walk's settle is counted from (`carried`). */
+  private readonly carry = new Map<string, ReadonlyMap<string, number>>();
 
   /** The same notice for a read made outside the broker: a per-order status poll a host asked for, which no walk carries. */
   announce(accountId: AccountId, surfaces: readonly string[]): void {
@@ -1285,6 +1380,36 @@ export const SIGNAL_READS: Readonly<Record<'gcItem' | 'gcItemRemoved' | 'orderCh
 
 /** The CSFloat surfaces on a cadence while the account's CSFloat connection is not `DISCONNECTED`. */
 export const CSFLOAT_PASS_SURFACES: readonly Surface[] = ['csfloat-account-status', 'csfloat-stall', 'csfloat-trades', 'csfloat-inventory', 'csfloat-buy-orders'];
+
+/** Every surface a refresh can name: the ones `scopes` gives an account. `refresh.now`'s `surfaces` is held to it. */
+export const REFRESHABLE_SURFACES: readonly Surface[] = [...SURFACE_ORDER, ...CSFLOAT_PASS_SURFACES, 'csfloat-listing'];
+
+/** Of two readings of the counts, the earlier: counts only grow, so the smaller of each. */
+function earlier(left: ReadonlyMap<string, number>, right: ReadonlyMap<string, number>): ReadonlyMap<string, number> {
+  const tables = new Set([...left.keys(), ...right.keys()]);
+  return new Map([...tables].map((table) => [table, Math.min(left.get(table) ?? 0, right.get(table) ?? 0)]));
+}
+
+/**
+ * The paged tables each surface's walk writes, by the surface `EngineDatabase.touch` counts them on: what a change notice
+ * of that surface counts from its previous notice (`ReadBroker.changedRows`). A surface is here only when every row its
+ * walk writes that a read shows is counted; one that is not (the wallet, the persona, CSFloat's status and inventory, the
+ * Community inventory, the in-game store) carries no count, because the engine cannot know (`N-FRESH-13`).
+ */
+export const WALK_TABLES: Readonly<Partial<Record<Surface, readonly string[]>>> = {
+  'gc-inventory': ['item', 'storage_unit', 'event'],
+  'gc-storage-units': ['storage_unit', 'item', 'event'],
+  'gc-casket': ['storage_unit', 'item', 'event'],
+  'steam-market': ['venue_order', 'economic_event', 'event'],
+  'steam-market-history': ['market_history', 'venue_order', 'economic_event', 'event'],
+  'steam-trade-offers': ['trade_offer'],
+  'steam-trade-history': ['executed_trade', 'economic_event', 'item', 'event'],
+  'csfloat-stall': ['venue_order'],
+  'csfloat-listing': ['venue_order'],
+  'csfloat-buy-orders': ['venue_order'],
+  'csfloat-trades': ['csfloat_trade', 'venue_order', 'event'],
+  'csfloat-trade': ['csfloat_trade', 'venue_order']
+};
 
 /**
  * The longest an owned transfer lets a surface wait, whatever its tier's cadence: the offers

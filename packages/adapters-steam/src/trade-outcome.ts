@@ -9,7 +9,7 @@ import type { MutationOutcome } from '@cslytics/ports';
 export const OFFER_LIMIT_RETRY_MS = 120_000;
 
 /** EResult belongs to the attempt, never to trade_offer_state. */
-export function tradeMutationOutcome(operation: 'send' | 'accept' | 'cancel', status: number, body: unknown): MutationOutcome {
+export function tradeMutationOutcome(operation: 'send' | 'accept' | 'cancel' | 'decline', status: number, body: unknown): MutationOutcome {
   const raw = body && typeof body === 'object' ? body as Record<string, unknown> : {};
   // Keep only response fields, never a request URL, cookie jar or trade token.
   const evidence = Object.fromEntries(['tradeofferid', 'tradeid', 'needs_mobile_confirmation',
@@ -21,8 +21,10 @@ export function tradeMutationOutcome(operation: 'send' | 'accept' | 'cancel', st
   const suffix = /\((\d+)\)\s*$/.exec(error);
   const code = suffix ? Number(suffix[1]) : undefined;
   const reject = (reason: string): Extract<MutationOutcome, { kind: 'DEFINITIVELY_REJECTED' }> => ({ kind: 'DEFINITIVELY_REJECTED', reason, raw: evidence });
-  if (operation === 'cancel' && (error || (Number.isInteger(raw.success) && raw.success !== 1))) {
-    return reject(`cancel-refused${code === undefined ? '' : `-${code}`}`);
+  // A decline answers as a cancel does: HTTP 200 even when refused, the refusal in `strError` or an
+  // integer `success` other than 1 (corpus `steamcommunity.trade.cancel-decline`).
+  if ((operation === 'cancel' || operation === 'decline') && (error || (Number.isInteger(raw.success) && raw.success !== 1))) {
+    return reject(`${operation}-refused${code === undefined ? '' : `-${code}`}`);
   }
   if (error) {
     if (code === 15 || code === 26) return reject(`trade-rejected-${code}`);

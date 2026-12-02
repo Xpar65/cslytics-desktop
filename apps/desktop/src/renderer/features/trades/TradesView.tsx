@@ -13,6 +13,7 @@ import {
   TRADE_FLOW,
   TRADE_ORIGIN_CLASS,
   TRADE_STAGE,
+  TRADE_SURFACES,
   defaultItemView,
   tradeKey,
   tradeQuantity,
@@ -25,11 +26,9 @@ import {
 type AccountName = { id: string; name: string; avatarRef?: string | null | undefined; steamId64?: string | null | undefined };
 
 /**
- * The walks whose rows this page is made of. A notice from one re-reads the open trade, the counts
- * and the list's first page; `gc-inventory` is here because an own transfer finishes on an inventory
- * walk, and `catalogue` because names arrive after the first paint.
+ * A notice from a walk the page is made of (`TRADE_SURFACES`) re-reads the open trade, the counts and
+ * the list's first page; so does `catalogue`, because names arrive after the first paint.
  */
-const WATCHED = ['steam-trade-offers', 'steam-trade-history', 'csfloat-trades', 'gc-inventory'];
 
 type Selected = { accountId: string; entryKey: string };
 type Loaded = { key: string; entry: NamedTradeEntry | null; error: string | null };
@@ -74,7 +73,7 @@ export function TradesView({ accountIds, accounts }: { accountIds: string[]; acc
   useEffect(() => {
     const inScope = new Set(scope.split('\0'));
     return window.trading.subscribe((notice) => {
-      if (notice.surfaces.includes('catalogue') || (inScope.has(notice.accountId) && notice.surfaces.some((surface) => WATCHED.includes(surface)))) {
+      if (notice.surfaces.includes('catalogue') || (inScope.has(notice.accountId) && notice.surfaces.some((surface) => TRADE_SURFACES.includes(surface)))) {
         setRevision((current) => current + 1);
       }
     });
@@ -200,7 +199,7 @@ export function TradesView({ accountIds, accounts }: { accountIds: string[]; acc
             : <Empty icon="loader" title="Reading the trade…" />
         ) : (
           <div className="trade-main" key={selectedKey ?? ''}>
-            <TradeHeader entry={entry} accounts={accounts} multiAccount={accountIds.length > 1} />
+            <TradeHeader entry={entry} accounts={accounts} multiAccount={accountIds.length > 1} onChanged={() => setRevision((current) => current + 1)} />
             <TradeItems entry={entry} view={view} subject={liveSubject} onSubject={setSubject} revision={revision} peer={nameOf(entry.peerAccountId)} />
           </div>
         )}

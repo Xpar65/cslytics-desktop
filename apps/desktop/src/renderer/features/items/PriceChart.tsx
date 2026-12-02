@@ -8,7 +8,8 @@ import { formatInZone } from '../../lib/time.js';
  * The pointer (or Left and Right once the chart has focus) moves a crosshair to the nearest point
  * of the first series, and a tooltip names its date, each series' value there and, where a point
  * carries one, its sales count. A series whose range does not reach the pointer is left out of the
- * tooltip rather than reporting its end. The float curve has a chart of its own (`FloatCurveChart`).
+ * tooltip rather than reporting its end; with `exact`, so is one with no point of its own at the
+ * pointer's time. The float curve has a chart of its own (`FloatCurveChart`).
  *
  * Where the first series carries sales counts, they stand behind the line as bars of sales per
  * unit time, in a band along the foot of the plot. The price keeps the only axis: the bars have
@@ -45,13 +46,19 @@ const PER: Record<VolumeUnit, { key: string; tip: string }> = {
 /** What a bar the series covers only part of adds to its tooltip, so its low height is not read as a slump. */
 const PARTIAL = { whole: '', start: ' within the span', end: ' so far' } as const;
 
-export function PriceChart({ series, formatY, formatTick = formatY, ariaLabel, height = HEIGHT, testId }: {
+export function PriceChart({ series, formatY, formatTick = formatY, ariaLabel, height = HEIGHT, testId, exact = false }: {
   series: readonly ChartSeries[];
   formatY: (y: number) => string;
   formatTick?: ((y: number) => string) | undefined;
   ariaLabel: string;
   height?: number | undefined;
   testId?: string | undefined;
+  /**
+   * A series answers the tooltip only with a point of its own at the pointer's time. For lines over
+   * one set of times with holes in some, where a hole is a figure nobody recorded: the line is left
+   * out of the tooltip there, rather than naming its neighbour's figure as this time's.
+   */
+  exact?: boolean | undefined;
 }): React.JSX.Element {
   const frame = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(640);
@@ -104,7 +111,7 @@ export function PriceChart({ series, formatY, formatTick = formatY, ariaLabel, h
   const base = top + plotHeight;
 
   const hovered = hover === null ? null : primary.points[hover] ?? null;
-  const rows = hovered === null ? [] : tooltipRows(drawn, hovered.x);
+  const rows = hovered === null ? [] : tooltipRows(drawn, hovered.x, exact);
   const pointerLabel = hovered === null ? '' : formatInZone(hovered.x, isHourly(primaryXs, hover!)
     ? { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }
     : { day: 'numeric', month: 'short', year: 'numeric' });
@@ -264,10 +271,11 @@ function barPath(x: number, base: number, width: number, height: number): string
 }
 
 /**
- * Each series' point nearest `at`, one row per label, for the series whose range reaches it.
- * A curve's bid line is several segments under one label; the segment the pointer is in answers.
+ * Each series' point nearest `at`, one row per label, for the series whose range reaches it; when
+ * `exact`, only a point at `at` itself answers. A curve's bid line is several segments under one
+ * label; the segment the pointer is in answers.
  */
-function tooltipRows(series: readonly ChartSeries[], at: number): Array<{ id: string; label: string; variable: string; point: ChartPoint }> {
+function tooltipRows(series: readonly ChartSeries[], at: number, exact: boolean): Array<{ id: string; label: string; variable: string; point: ChartPoint }> {
   const rows: Array<{ id: string; label: string; variable: string; point: ChartPoint }> = [];
   const seen = new Set<string>();
   for (const row of series) {
@@ -276,7 +284,7 @@ function tooltipRows(series: readonly ChartSeries[], at: number): Array<{ id: st
     const last = row.points[row.points.length - 1];
     if (!first || !last || at < first.x || at > last.x) continue;
     const index = nearestIndex(row.points.map((point) => point.x), at);
-    if (index === -1) continue;
+    if (index === -1 || (exact && row.points[index]!.x !== at)) continue;
     rows.push({ id: row.id, label: row.label, variable: row.variable, point: row.points[index]! });
     seen.add(row.label);
   }

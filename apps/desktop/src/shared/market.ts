@@ -1,7 +1,10 @@
 import type {
-  BaseSum, Converted, CurvesPriced, DailyTop, NameStatus, SchedulerStatus, StoredBook, StoredCurve, StoredHistory, Valuation, ValuationSnapshotRow
+  BaseSum, Converted, CurvesPriced, DailyTop, NameStatus, SchedulerStatus, StoredBook, StoredCurve, StoredHistory, Valuation
 } from '@cslytics/market-data';
 import type { CurrencySettings } from './api.js';
+
+/** What `portfolio.history` answers: the series, already added and converted (valuation history plan D11). */
+export type { HistoryRange, ValuationHistory, ValuationHistoryPoint } from '@cslytics/market-data';
 
 /**
  * What main answers about prices (portfolio and pricing plan §3). Types only: the window formats
@@ -36,10 +39,17 @@ export type ObservedByCurrency = {
   listed: ObservedFigure;
   /** Seller-receives on listings Steam is holding. */
   onHold: ObservedFigure;
-  /** Seller-receives across live and on-hold listings. Never added to a total: the units are valued in inventory. */
+  /** Seller-receives across live and on-hold Steam listings. Never added to a total: the units are valued in inventory. */
   listings: ObservedFigure;
   /** Inside the Steam wallet already: never added to it. */
   buyOrders: ObservedFigure;
+  /**
+   * What the CSFloat stall's listings ask: the buyer price CSFloat named, before its fee. Never
+   * added to a total, for the reason `listings` is not.
+   */
+  csfloatListings: ObservedFigure;
+  /** What open CSFloat buy orders would still spend. Never added to anything. */
+  csfloatBuyOrders: ObservedFigure;
 };
 
 /** The observed quantities a page shows, each one per currency above. */
@@ -123,8 +133,6 @@ export type PortfolioValuation = {
    * headline never wait for it.
    */
   floatValued: boolean;
-  /** The newest day a valuation snapshot was written for any of these accounts. */
-  lastSnapshotDay: string | null;
   /** Where the order book's prices were observed from: the currency of the newest book, by code. */
   observedIn: string | null;
   /** `null` while no snapshot prices anything: signed out, no feature, none fetched, or one too old. */
@@ -174,6 +182,28 @@ export type ItemBook = {
 
 export type ItemHistory = StoredHistory | null;
 export type ItemCurve = StoredCurve | null;
+
+/**
+ * One part of CSFloat's market for the Items page (`item.csfloat`), read with an account's own key:
+ * how the last ask went, and the newest answer main holds, which a failed or throttled ask leaves
+ * in place with its age. `no-key` is an account with no key in use; `unsupported`, an engine host
+ * that composed no CSFloat market; `invalid-key`, a key CSFloat refused; `refused`, a route it
+ * refused for this key; `throttled`, a budget spent until `until`.
+ */
+export type CsfloatPartState = 'ok' | 'no-key' | 'unsupported' | 'invalid-key' | 'refused' | 'throttled' | 'unavailable';
+export type CsfloatPart<T> = { state: CsfloatPartState; value: T | null; observedAt: string | null; until: string | null };
+
+/** CSFloat's book for a name: its cheapest listings and its plain buy orders, in US cents. */
+export type CsfloatBookAnswer = {
+  name: string;
+  listings: CsfloatPart<import('@cslytics/ports').CsfloatMarketListing[]>;
+  bids: CsfloatPart<import('@cslytics/ports').CsfloatMarketBid[]>;
+  /** The lowest ask and the best bid in the page's currency, at the day's rate; null when already in it or no rate exists. */
+  converted: { ask: Converted | null; bid: Converted | null };
+};
+
+/** CSFloat's sales for a name, a day at a time, oldest first, in US cents. */
+export type CsfloatSalesAnswer = { name: string; sales: CsfloatPart<import('@cslytics/ports').CsfloatSalesDay[]> };
 
 /** One market name an item is sold under, with how many units of it the scope holds. */
 export type ItemVariant = {
@@ -245,5 +275,3 @@ export type SkinTile = {
 
 /** One page of the skins the Items page's chips name; `next` is where the following page starts, or `null` at the end. */
 export type SkinPage = { total: number; skins: SkinTile[]; next: number | null };
-
-export type MarketHistoryRow = ValuationSnapshotRow;

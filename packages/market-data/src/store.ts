@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { HOURLY_WINDOW_DAYS, type PointPart, type PointSeries, type ValuationPoint } from './history.js';
 import type { CurveDoc, FxRates, OrderBook, PriceHistory, PriceSnapshot, PriceSnapshotRow } from './types.js';
 
 /**
@@ -6,15 +7,21 @@ import type { CurveDoc, FxRates, OrderBook, PriceHistory, PriceSnapshot, PriceSn
  *
  * Desktop-owned, beside `settings.json`, with main as its only writer and the engine runtime never
  * opening it (portfolio and pricing plan D3). It is not the trading record: deleting it loses the
- * daily history and nothing else, and no trading decision, ledger row or recovery reads it.
+ * valuation history and the days of top of book, and no trading decision, ledger row or recovery
+ * reads it. The valuation history is the one thing in it that cannot be fetched again.
  *
  * Every row that carries money carries its currency beside it, and a book in another currency is
  * another row, never an overwrite: an egress that changes mid-session (a VPN) must not make an
  * AUD figure read as USD. Nothing is ever stored converted.
  */
 
-/** 2 added the member price snapshot (portfolio prices plan D12); a file at 1 gains its two tables in place. */
-export const MARKET_SCHEMA_VERSION = 2;
+/**
+ * 2 added the member price snapshot (portfolio prices plan D12); a file at 1 gains its two tables in
+ * place. 3 replaced the daily `valuation_snapshot` with the hourly `valuation_point` and its
+ * `valuation_part`s (valuation history plan D2, D3, D6); a file below it has its daily rows copied
+ * across as points, and the old table dropped, as it opens.
+ */
+export const MARKET_SCHEMA_VERSION = 3;
 
 export class MarketSchemaNewerError extends Error {
   constructor(readonly found: number) {
@@ -71,19 +78,6 @@ export type StoredPriceSnapshot = {
   /** The last time the API answered for it, with a document or a 304. */
   fetchedAt: string;
 };
-export type ValuationSnapshotRow = {
-  accountId: string;
-  day: string;
-  basis: 'mid' | 'liquidation';
-  /** ISO code of the native currency the cents are in. Never a converted figure. */
-  currency: string;
-  cents: number;
-  namesPriced: number;
-  namesUnpriced: number;
-  unitsUnpriced: number;
-  fxAsOf: string | null;
-};
-
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_version(version INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS book(
@@ -101,10 +95,14 @@ CREATE TABLE IF NOT EXISTS name_status(
 CREATE TABLE IF NOT EXISTS history(name TEXT PRIMARY KEY, currency INTEGER NOT NULL, fetched_at TEXT NOT NULL, points_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS curve(venue TEXT NOT NULL, name TEXT NOT NULL, fetched_at TEXT NOT NULL, etag TEXT, doc_json TEXT, PRIMARY KEY(venue, name));
 CREATE TABLE IF NOT EXISTS fx_snapshot(as_of TEXT PRIMARY KEY, fetched_at TEXT NOT NULL, stale INTEGER NOT NULL, rates_json TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS valuation_snapshot(
-  account_id TEXT NOT NULL, day TEXT NOT NULL, basis TEXT NOT NULL, currency TEXT NOT NULL, cents INTEGER NOT NULL,
-  names_priced INTEGER NOT NULL, names_unpriced INTEGER NOT NULL, units_unpriced INTEGER NOT NULL, fx_as_of TEXT,
-  PRIMARY KEY(account_id, day, basis, currency));
+CREATE TABLE IF NOT EXISTS valuation_point(
+  account_id TEXT NOT NULL, at TEXT NOT NULL, recorded_at TEXT NOT NULL,
+  kinds_priced INTEGER NOT NULL, kinds_unpriced INTEGER NOT NULL, units_unpriced INTEGER NOT NULL,
+  PRIMARY KEY(account_id, at));
+CREATE TABLE IF NOT EXISTS valuation_part(
+  account_id TEXT NOT NULL, at TEXT NOT NULL, series TEXT NOT NULL, category TEXT NOT NULL, currency TEXT NOT NULL,
+  cents INTEGER NOT NULL, units INTEGER NOT NULL,
+  PRIMARY KEY(account_id, at, series, category, currency));
 CREATE TABLE IF NOT EXISTS price_snapshot(
   venue TEXT NOT NULL, name TEXT NOT NULL, lowest_ask_cents INTEGER, highest_bid_cents INTEGER,
   ask_units INTEGER NOT NULL, bid_units INTEGER NOT NULL, bids_json TEXT NOT NULL, as_of TEXT NOT NULL, absent INTEGER NOT NULL,
@@ -114,6 +112,50 @@ CREATE TABLE IF NOT EXISTS price_snapshot_meta(
   venue TEXT PRIMARY KEY, schema INTEGER NOT NULL, generated_at TEXT NOT NULL, exported_at TEXT NOT NULL, fx_as_of TEXT NOT NULL,
   count INTEGER NOT NULL, etag TEXT, fetched_at TEXT NOT NULL);
 `;
+
+/**
+ * Schema 2's daily rows as schema 3's points (valuation history plan D6): one point per account and
+ * day at the day's first instant, with the largest counts the day's rows carried, and one part per
+ * row, its basis as the series, no category (none was kept then) and no units. Then the old table
+ * goes, so the same figure is never kept in two places. The `fx_as_of` a row carried is not kept: a
+ * point is converted by the rate of its own day, which `fx_snapshot` holds.
+ */
+const COPY_DAILY_ROWS = `
+INSERT INTO valuation_point(account_id, at, recorded_at, kinds_priced, kinds_unpriced, units_unpriced)
+  SELECT account_id, day || 'T00:00:00.000Z', day || 'T00:00:00.000Z', MAX(names_priced), MAX(names_unpriced), MAX(units_unpriced)
+  FROM valuation_snapshot GROUP BY account_id, day;
+INSERT INTO valuation_part(account_id, at, series, category, currency, cents, units)
+  SELECT account_id, day || 'T00:00:00.000Z', basis, '', currency, cents, 0 FROM valuation_snapshot;
+DROP TABLE valuation_snapshot;
+`;
+
+/** Account ids per statement: the most a query binds at once, as the name batches below. */
+const ACCOUNT_CHUNK = 500;
+
+type PointRow = { account_id: string; at: string; recorded_at: string; kinds_priced: number; kinds_unpriced: number; units_unpriced: number };
+type PartRow = { account_id: string; at: string; series: PointSeries; category: string; currency: string; cents: number; units: number };
+
+/** Heads and their parts as points, oldest first and by account within an instant. */
+function toPoints(heads: readonly PointRow[], parts: readonly PartRow[]): ValuationPoint[] {
+  const byKey = new Map<string, ValuationPoint>();
+  const points = heads.map((row) => {
+    const point: ValuationPoint = {
+      accountId: row.account_id, at: row.at, recordedAt: row.recorded_at,
+      kindsPriced: row.kinds_priced, kindsUnpriced: row.kinds_unpriced, unitsUnpriced: row.units_unpriced, parts: []
+    };
+    byKey.set(`${row.account_id}\u0000${row.at}`, point);
+    return point;
+  });
+  for (const row of parts) {
+    const part: PointPart = { series: row.series, category: row.category, currency: row.currency, cents: row.cents, units: row.units };
+    byKey.get(`${row.account_id}\u0000${row.at}`)?.parts.push(part);
+  }
+  return points.sort((a, b) => byCodeUnits(a.at, b.at) || byCodeUnits(a.accountId, b.accountId));
+}
+
+function byCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 
 /** `YYYY-MM-DD` in UTC, the day a daily row and a snapshot are keyed by. */
 export function dayOf(iso: string): string {
@@ -152,11 +194,24 @@ export class MarketDataStore {
       throw new MarketSchemaNewerError(version);
     }
     db.exec('PRAGMA journal_mode=WAL');
-    // Every statement in the schema is additive, so a file at an older version gains what it
-    // lacks in place and keeps its books and its daily history; only the stamp moves.
-    db.exec(SCHEMA);
-    if (version === 0) db.prepare('INSERT INTO schema_version(version) VALUES (?)').run(MARKET_SCHEMA_VERSION);
-    else if (version < MARKET_SCHEMA_VERSION) db.prepare('UPDATE schema_version SET version=?').run(MARKET_SCHEMA_VERSION);
+    // Every statement in the schema is additive, so a file at an older version gains what it lacks
+    // in place and keeps its books; only the stamp moves. The one step that is not additive is the
+    // copy of schema 2's daily rows into points, which drops the table it copied from. So the
+    // schema, the copy and the stamp are one transaction: a file closed half-way through opens
+    // again at its old version with its old table whole, and is copied then.
+    db.exec('BEGIN');
+    try {
+      db.exec(SCHEMA);
+      const daily = db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='valuation_snapshot'").get() as { n: number };
+      if (version < 3 && daily.n > 0) db.exec(COPY_DAILY_ROWS);
+      if (version === 0) db.prepare('INSERT INTO schema_version(version) VALUES (?)').run(MARKET_SCHEMA_VERSION);
+      else if (version < MARKET_SCHEMA_VERSION) db.prepare('UPDATE schema_version SET version=?').run(MARKET_SCHEMA_VERSION);
+      db.exec('COMMIT');
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* SQLite already rolled it back */ }
+      db.close();
+      throw error;
+    }
     return new MarketDataStore(db);
   }
 
@@ -375,37 +430,129 @@ export class MarketDataStore {
     return out;
   }
 
-  // ── valuation snapshots ────────────────────────────────────────────────────────────────────
+  // ── valuation history ──────────────────────────────────────────────────────────────────────
 
   /**
-   * One row per account, day, basis and native currency. A later write on the same day replaces
-   * only when it priced at least as many names: a valuation taken mid-fill, or over an unfinished
-   * walk, must never overwrite a fuller one and leave a dip in the history that nothing explains.
+   * Replaces the account's point for that hour, head and parts together, unless the one held priced
+   * more kinds. False when the held point was kept.
+   *
+   * One point an hour, and a later write in the hour is the hour's figure only when it priced at
+   * least as many kinds (valuation history plan D2): a thinner read must never overwrite a fuller
+   * one and leave a dip that nothing explains. The point is replaced whole, so no part of the
+   * figure it replaces survives beside it: a category the account has since sold out of is gone.
    */
-  putValuationSnapshot(row: ValuationSnapshotRow): void {
-    this.db.prepare(`INSERT INTO valuation_snapshot(account_id, day, basis, currency, cents, names_priced, names_unpriced, units_unpriced, fx_as_of) VALUES (?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(account_id, day, basis, currency) DO UPDATE SET cents=excluded.cents, names_priced=excluded.names_priced,
-        names_unpriced=excluded.names_unpriced, units_unpriced=excluded.units_unpriced, fx_as_of=excluded.fx_as_of
-      WHERE excluded.names_priced >= valuation_snapshot.names_priced`)
-      .run(row.accountId, row.day, row.basis, row.currency, row.cents, row.namesPriced, row.namesUnpriced, row.unitsUnpriced, row.fxAsOf);
+  putValuationPoint(point: ValuationPoint): boolean {
+    const held = this.db.prepare('SELECT kinds_priced FROM valuation_point WHERE account_id=? AND at=?');
+    const head = this.db.prepare(`INSERT INTO valuation_point(account_id, at, recorded_at, kinds_priced, kinds_unpriced, units_unpriced) VALUES (?,?,?,?,?,?)
+      ON CONFLICT(account_id, at) DO UPDATE SET recorded_at=excluded.recorded_at, kinds_priced=excluded.kinds_priced,
+        kinds_unpriced=excluded.kinds_unpriced, units_unpriced=excluded.units_unpriced`);
+    const part = this.db.prepare('INSERT INTO valuation_part(account_id, at, series, category, currency, cents, units) VALUES (?,?,?,?,?,?,?)');
+    this.db.exec('BEGIN');
+    try {
+      const kept = held.get(point.accountId, point.at) as { kinds_priced: number } | undefined;
+      if (kept !== undefined && kept.kinds_priced > point.kindsPriced) {
+        this.db.exec('COMMIT');
+        return false;
+      }
+      this.db.prepare('DELETE FROM valuation_part WHERE account_id=? AND at=?').run(point.accountId, point.at);
+      head.run(point.accountId, point.at, point.recordedAt, point.kindsPriced, point.kindsUnpriced, point.unitsUnpriced);
+      for (const row of point.parts) part.run(point.accountId, point.at, row.series, row.category, row.currency, row.cents, row.units);
+      this.db.exec('COMMIT');
+      return true;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
-  valuationSnapshots(accountIds: readonly string[], sinceDay?: string): ValuationSnapshotRow[] {
-    if (accountIds.length === 0) return [];
-    const marks = accountIds.map(() => '?').join(',');
-    const rows = (sinceDay === undefined
-      ? this.db.prepare(`SELECT * FROM valuation_snapshot WHERE account_id IN (${marks}) ORDER BY day, account_id, basis, currency`).all(...accountIds)
-      : this.db.prepare(`SELECT * FROM valuation_snapshot WHERE account_id IN (${marks}) AND day>=? ORDER BY day, account_id, basis, currency`).all(...accountIds, sinceDay)
-    ) as Array<{ account_id: string; day: string; basis: 'mid' | 'liquidation'; currency: string; cents: number; names_priced: number; names_unpriced: number; units_unpriced: number; fx_as_of: string | null }>;
-    return rows.map((row) => ({ accountId: row.account_id, day: row.day, basis: row.basis, currency: row.currency, cents: row.cents, namesPriced: row.names_priced, namesUnpriced: row.names_unpriced, unitsUnpriced: row.units_unpriced, fxAsOf: row.fx_as_of }));
+  /** Every point of these accounts at or after `sinceAt` (all of them when null), oldest first, each with its parts. */
+  valuationPoints(accountIds: readonly string[], sinceAt: string | null): ValuationPoint[] {
+    const heads: PointRow[] = [];
+    const parts: PartRow[] = [];
+    for (let start = 0; start < accountIds.length; start += ACCOUNT_CHUNK) {
+      const chunk = accountIds.slice(start, start + ACCOUNT_CHUNK);
+      const marks = chunk.map(() => '?').join(',');
+      const since = sinceAt === null ? '' : ' AND at>=?';
+      const params = sinceAt === null ? chunk : [...chunk, sinceAt];
+      heads.push(...this.db.prepare(`SELECT * FROM valuation_point WHERE account_id IN (${marks})${since}`).all(...params) as PointRow[]);
+      parts.push(...this.db.prepare(`SELECT * FROM valuation_part WHERE account_id IN (${marks})${since} ORDER BY series, category, currency`).all(...params) as PartRow[]);
+    }
+    return toPoints(heads, parts);
+  }
+
+  /** Each account's newest point before `at`, with its parts: what a read carries forward from at its left edge. */
+  valuationPointsBefore(accountIds: readonly string[], at: string): ValuationPoint[] {
+    const heads: PointRow[] = [];
+    const parts: PartRow[] = [];
+    for (let start = 0; start < accountIds.length; start += ACCOUNT_CHUNK) {
+      const chunk = accountIds.slice(start, start + ACCOUNT_CHUNK);
+      const newest = `SELECT account_id, MAX(at) AS at FROM valuation_point WHERE account_id IN (${chunk.map(() => '?').join(',')}) AND at<? GROUP BY account_id`;
+      heads.push(...this.db.prepare(`SELECT p.* FROM valuation_point p JOIN (${newest}) n ON p.account_id=n.account_id AND p.at=n.at`).all(...chunk, at) as PointRow[]);
+      parts.push(...this.db.prepare(`SELECT p.* FROM valuation_part p JOIN (${newest}) n ON p.account_id=n.account_id AND p.at=n.at ORDER BY p.series, p.category, p.currency`).all(...chunk, at) as PartRow[]);
+    }
+    return toPoints(heads, parts);
+  }
+
+  hasValuationPoint(accountId: string, at: string): boolean {
+    return this.db.prepare('SELECT 1 AS found FROM valuation_point WHERE account_id=? AND at=?').get(accountId, at) !== undefined;
+  }
+
+  /**
+   * Thins points from UTC days more than HOURLY_WINDOW_DAYS old to each account's last point of each
+   * day; returns how many points went.
+   *
+   * A day is thinned only once all of it is older than the window, so the hourly read of the last
+   * seven days never meets a thinned hour. Nothing is rewritten: the day keeps the point it ended
+   * on, a day already down to one point is untouched, and a daily point is never deleted (valuation
+   * history plan D5). The parts of every point that goes go with it, in the same transaction.
+   */
+  thinValuationPoints(now: Date): number {
+    const edge = new Date(now.getTime() - HOURLY_WINDOW_DAYS * 24 * 60 * 60_000);
+    if (Number.isNaN(edge.getTime())) throw new RangeError('thinValuationPoints: not a time');
+    const cutoff = `${edge.toISOString().slice(0, 10)}T00:00:00.000Z`;
+    // A point with a later point of the same account on the same UTC day. `date(day, '+1 day')` is
+    // the next day's `YYYY-MM-DD`, which sorts after every instant of the day and before every one
+    // of the next. Found on the heads, which are few, and deleted by key, so a pass with nothing to
+    // thin reads no part at all.
+    const doomed = this.db.prepare(`SELECT account_id, at FROM valuation_point p WHERE at<? AND EXISTS (
+      SELECT 1 FROM valuation_point later WHERE later.account_id=p.account_id AND later.at>p.at AND later.at<date(substr(p.at, 1, 10), '+1 day'))`)
+      .all(cutoff) as Array<{ account_id: string; at: string }>;
+    if (doomed.length === 0) return 0;
+    const parts = this.db.prepare('DELETE FROM valuation_part WHERE account_id=? AND at=?');
+    const head = this.db.prepare('DELETE FROM valuation_point WHERE account_id=? AND at=?');
+    this.db.exec('BEGIN');
+    try {
+      for (const row of doomed) {
+        parts.run(row.account_id, row.at);
+        head.run(row.account_id, row.at);
+      }
+      this.db.exec('COMMIT');
+      return doomed.length;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  /** Every point and part of one account: what removing the account takes with it. */
+  forgetValuation(accountId: string): void {
+    this.db.exec('BEGIN');
+    try {
+      this.db.prepare('DELETE FROM valuation_part WHERE account_id=?').run(accountId);
+      this.db.prepare('DELETE FROM valuation_point WHERE account_id=?').run(accountId);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   /** Row counts per table, for a status line and for tests. */
-  counts(): Record<'book' | 'book_daily' | 'name_status' | 'history' | 'curve' | 'fx_snapshot' | 'valuation_snapshot' | 'price_snapshot', number> {
+  counts(): Record<'book' | 'book_daily' | 'name_status' | 'history' | 'curve' | 'fx_snapshot' | 'valuation_point' | 'valuation_part' | 'price_snapshot', number> {
     const count = (table: string): number => (this.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
     return {
       book: count('book'), book_daily: count('book_daily'), name_status: count('name_status'), history: count('history'), curve: count('curve'),
-      fx_snapshot: count('fx_snapshot'), valuation_snapshot: count('valuation_snapshot'), price_snapshot: count('price_snapshot')
+      fx_snapshot: count('fx_snapshot'), valuation_point: count('valuation_point'), valuation_part: count('valuation_part'), price_snapshot: count('price_snapshot')
     };
   }
 }

@@ -3,9 +3,10 @@ import type { AccountId, MutationOutcome } from '../kernel.js';
 /**
  * The CS2 in-game store: the Game Coordinator's price sheet and its purchase transaction.
  *
- * A purchase is three GC messages with a human step in the middle: `StorePurchaseInit` opens a
- * transaction and names a Steam checkout URL, the account holder approves that checkout, and
- * `StorePurchaseFinalize` asks the GC to deliver. Every step here reports an *attempt*; the
+ * A purchase is three GC messages with an approval in the middle: `StorePurchaseInit` opens a
+ * transaction, Steam asks the client to authorise it and names the transaction its checkout page
+ * is filed under, the account holder approves that checkout, and `StorePurchaseFinalize` asks the
+ * GC to deliver. Every step here reports an *attempt*; the
  * items are proved by the inventory surface and the money by the wallet surface, never by the
  * responses this port returns (repository rule 1).
  *
@@ -57,7 +58,8 @@ export type StorePurchaseFinalizeRaw = { result: number; itemIds: string[] };
 
 export type StoreApprovalOutcome =
   | { kind: 'approved'; transactionId: string | null }
-  | { kind: 'declined' }
+  /** `reason` is set when the adapter itself refused, e.g. Steam quoted a different total. */
+  | { kind: 'declined'; reason?: string }
   | { kind: 'closed' }
   | { kind: 'timeout' };
 

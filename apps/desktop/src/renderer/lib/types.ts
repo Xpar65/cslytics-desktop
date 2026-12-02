@@ -96,6 +96,11 @@ export type AccountHoldings = {
   onHoldReceiveCents: number;
   awaitingConfirmationReceiveCents: number;
   buyOrderOpenCents: number;
+  /**
+   * The CSFloat book in US dollars: what the listings ask (the buyer price, before CSFloat's fee) and
+   * what open buy orders would still spend. Optional because an engine host on an older build sends none.
+   */
+  csfloatMarket?: { listedCents: number; buyOrderOpenCents: number };
   counts: {
     itemsMain: number;
     itemsCrated: number;
@@ -109,6 +114,8 @@ export type AccountHoldings = {
     listingsAwaitingConfirmation: number;
     buyOrdersActive: number;
     csfloatBuyOrdersActive: number;
+    /** Listings in the account's CSFloat stall. Absent from an engine host on an older build. */
+    csfloatListingsActive?: number;
     storageUnits: number;
     storedItems: number;
   };

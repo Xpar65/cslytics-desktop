@@ -7,12 +7,16 @@ import { Icon } from '../../components/Icon.js';
 import { VenueMark } from '../../components/VenueMark.js';
 import { formatRelative } from '../../lib/labels.js';
 import { StageIcon } from './StageIcon.js';
-import { TRADE_FLOW, quantityLine, rowPreviews, stageBadge, tradeKey, tradeQuantity, tradeTitle, type NamedTradeRow } from './trade-state.js';
+import { TRADE_FLOW, WAITING_ON_YOU, WAITING_TAG, quantityLine, rowPreviews, stageBadge, tradeKey, tradeQuantity, tradeTitle, type NamedTradeRow } from './trade-state.js';
 
 type AccountName = { id: string; name: string; avatarRef?: string | null | undefined };
 
 /**
- * The rail: every trade the filters leave, newest first, one keyset page at a time.
+ * The rail: every trade the filters leave, one keyset page at a time — the offers waiting for the
+ * person to accept or decline them first, then the other pending trades coming in, then those going
+ * out, then those in their reversal period, then the past, each newest first (the engine's
+ * `TradeRank`). Only an offer waiting on the person is tinted and tagged: it is the one row that asks
+ * something of them.
  *
  * Condensed on purpose. It shares the page with the trade and, when an item is open, the inspector,
  * so a row is two lines: what the trade was for, then its state, its size and how long ago. Its
@@ -78,12 +82,14 @@ export function TradeList({ accountIds, accounts, stage, origin, flow, selectedK
           const account = nameOf(row.accountId)!;
           const title = tradeTitle(row, nameOf(row.peerAccountId));
           const previews = rowPreviews(row);
-          const said = [title, direction?.label, state.label].filter(Boolean);
+          const waiting = row.rank === WAITING_ON_YOU;
+          const said = [title, waiting ? WAITING_TAG.label : null, direction?.label, state.label].filter(Boolean);
           return (
             <button
               type="button"
               className="trade-row"
               data-selected={selected || undefined}
+              data-rank={row.rank}
               aria-current={selected || undefined}
               aria-label={said.join(', ')}
               // Folded to its thumbnail beside an open item, the row is named by this alone.
@@ -104,6 +110,7 @@ export function TradeList({ accountIds, accounts, stage, origin, flow, selectedK
               <span className="trade-row-text">
                 <span className="trade-row-title">{title}</span>
                 <span className="trade-row-meta">
+                  {waiting ? <span className="trade-row-waiting" title={WAITING_TAG.hint}>{WAITING_TAG.label}</span> : null}
                   <span className="trade-stage" data-tone={state.tone}><StageIcon name={state.icon} size={12} />{state.label}</span>
                   {/* One picture or two say how many; past two, or with none recorded, the count does. */}
                   {previews.more || tradeQuantity(row) === 0 ? <span className="trade-row-count">{quantityLine(row)}</span> : null}

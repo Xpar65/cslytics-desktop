@@ -26,9 +26,67 @@ export function assertAccountScope(database: EngineDatabase, ids: readonly strin
   if (database.knownAccountIds(accounts).length !== accounts.length) throw new Error('Unknown account in scope');
   return accounts;
 }
-/** The inventory each account's cursors were cut over: the last complete walk of it. */
+/**
+ * The last complete inventory walk of each account. No cursor is bound to it any more: a walk counts the units it
+ * changed (`EngineDatabase.touch`), so one that changed nothing leaves every inventory page as it was, and a cursor that
+ * died on every walk died for nothing. The positions read still answers it as its revision.
+ */
 export function readRevision(database: EngineDatabase, accounts: readonly string[]): string {
   return accounts.map(id => `${id}:${database.latestCompleteObservationForScope(id, 'account', null, 'gc-inventory')?.id ?? 0}`).join('|');
+}
+
+/**
+ * The surfaces a paged statement reads, by the surface `EngineDatabase.touch` counts each table's writes on: what its
+ * cursors are bound to, and nothing else. A cursor used to carry every surface's count of
+ * the account, so a work step updated, an offer written or a stall walked made a cursor into the inventory stale.
+ */
+export type PageDependency = { readonly surfaces: readonly string[] };
+
+/**
+ * Every paged read and the surfaces its statement reads, conservatively: a table the statement reads puts its surface
+ * here, and a table no store counts is named, with why, in `tests/unit/page-reads.test.ts`, which runs every read and
+ * fails on a table whose surface its read does not declare. Only the statement a cursor pages counts: a page's own
+ * decoration (a listing's authority, a trade's origin and items) is read fresh for every page.
+ */
+export const PAGE_READS = {
+  /** Holdings, every order of them, and the group summary: the units, and the Steam listings that say `steamListed`. */
+  inventory: { surfaces: ['item', 'venue_order'] },
+  /** Storage units, the unit's own row and the residents counted under it. */
+  storage: { surfaces: ['storage_unit', 'item'] },
+  /** Both venues' books: the orders, the holdings they name, and the reprice hops that date a price change. */
+  listings: { surfaces: ['venue_order', 'item', 'work'] },
+  /** A transfer's send hops, their members and the offers they put up. */
+  transfers: { surfaces: ['work', 'command_member', 'trade_offer'] },
+  /** The market history, the listing that names an event's item, and the ledger row its money is. */
+  history: { surfaces: ['market_history', 'venue_order', 'economic_event'] },
+  orders: { surfaces: ['venue_order'] },
+  activity: { surfaces: ['event'] },
+  /** Executed trades and offers, each with its lines. */
+  trades: { surfaces: ['executed_trade', 'trade_offer'] },
+  /** The moment each listing went live, each beside the market history's event of the same listing and type. */
+  'history-times': { surfaces: ['market_history_time', 'market_history'] },
+  ledger: { surfaces: ['economic_event'] },
+  /** The trade list: offers and trades with their lines, the hops of ours that sent them, and the CSFloat trades they carried. */
+  'trades-list': { surfaces: ['trade_offer', 'executed_trade', 'work', 'csfloat_trade'] },
+  /** One trade's lines, the holdings they name and the CSFloat trades that sold or bought them. */
+  'trade-items': { surfaces: ['trade_offer', 'executed_trade', 'item', 'csfloat_trade'] },
+  /** A command's members and the action each member's latest hop carries. */
+  'command-members': { surfaces: ['command_member', 'work'] },
+  /** `csfloat.page`: each book is bound to its own table's count (`pageCsfloat`). */
+  'csfloat-listings': { surfaces: ['venue_order'] },
+  'csfloat-sales': { surfaces: ['csfloat_trade'] },
+  'csfloat-operations': { surfaces: ['work'] }
+} as const satisfies Record<string, PageDependency>;
+export type PageRead = keyof typeof PAGE_READS;
+
+/**
+ * The revision a cursor of this read carries: the counts of the surfaces its statement reads, for these accounts. The
+ * surfaces are part of the value, so a cursor cut under another set, or before a read was bound to its own (a hash of
+ * every surface and the last inventory walk), never matches one cut now and is refused as stale rather than misread.
+ */
+export function pageRevision(database: EngineDatabase, accounts: readonly string[], dependsOn: PageDependency): string {
+  const surfaces = [...dependsOn.surfaces].sort();
+  return hash({ surfaces, marks: database.revisionMarks(accounts, surfaces) });
 }
 export function hash(value: unknown): string { return createHash('sha256').update(JSON.stringify(value)).digest('hex'); }
 export function decode(cursor: string): Cursor {
@@ -123,7 +181,7 @@ function walkFor(database: EngineDatabase, id: string, read: () => Walk): Walk {
  * page on, never pages cut at different instants. A cursor the walk cannot place falls back to the
  * row-value comparison.
  */
-export function queryPage<T>(database: EngineDatabase, request: PageableRequest, domain: string,
+export function queryPage<T>(database: EngineDatabase, request: PageableRequest, domain: string, dependsOn: PageDependency,
   sql: string, params: Param[], keys: string[], totals?: PageTotals): PageEnvelope<T> {
   const accounts = assertAccountScope(database, request.accountIds);
   const size = boundPageSize(request.pageSize);
@@ -131,8 +189,8 @@ export function queryPage<T>(database: EngineDatabase, request: PageableRequest,
   // A cursor read going one way is not a cursor into the other, so the direction is bound too. It
   // joins the hash only when it descends, which keeps every ascending cursor already issued valid.
   const binding = hash({ domain, accounts, filter: request.filter ?? {}, sort: 'sort' in request ? request.sort ?? 'localId' : '', ...(descending ? { direction: 'desc' } : {}) });
-  const marks = database.revisionMarks(accounts);
-  const revision = hash([marks, readRevision(database, accounts)]);
+  // Bound to the surfaces the statement reads, and to nothing else (`PAGE_READS`).
+  const revision = pageRevision(database, accounts, dependsOn);
   const cursor = request.cursor ? decode(request.cursor) : undefined;
   if (cursor && (cursor.binding !== binding || cursor.revision !== revision || cursor.after.length !== keys.length * 2)) return { kind: 'stale-page', reason: 'cursor does not match surface, scope, filter, sort or revision' };
   const columns = keyColumns(keys);
@@ -141,14 +199,20 @@ export function queryPage<T>(database: EngineDatabase, request: PageableRequest,
   let rows: Array<T & Record<string, Param>> | undefined;
   let count: PageTotals | undefined;
   if (cursor) {
-    // Not the parameters: a read judged at the engine's clock (`asOf`) passes a new instant every page.
-    const walk = walkFor(database, `${binding}|${revision}|${hash(sql)}`, () => {
+    // Not the parameters: a read judged at the engine's clock (`asOf`) passes a new instant every page. The sightings
+    // are: a walk that saw rows again moved the marks a page shows of them (a listing's `observedAt`) and no revision, so
+    // the cursor stays good while a walk kept from before it would show the older marks.
+    const walk = walkFor(database, `${binding}|${revision}|${database.sightings(accounts, dependsOn.surfaces)}|${hash(sql)}`, () => {
       const all = database.raw().prepare(`SELECT * FROM (${sql}) ORDER BY ${order}`).all(...params) as Array<Record<string, Param>>;
       return { rows: all, after: new Map(all.map((row, index) => [keysOf(row, keys, domain), index + 1])), total: counted(all.length) };
     });
     const from = walk.after.get(JSON.stringify(cursor.after));
     if (from !== undefined) {
-      rows = walk.rows.slice(from, from + size + 1) as Array<T & Record<string, Param>>;
+      // Copies, never the walk's own rows: a reader strips its sort columns from what it is handed (`pageListings`,
+      // `pageInventoryOrdered`), and a stripped row left in the walk carried no key into the next walk's cursors, so
+      // a second walk of an unchanged book went back to its first page and never ended (800
+      // listings read as 10,000 pages, 2026-11-20). A row is flat, SQLite's own values, so a spread copies it whole.
+      rows = walk.rows.slice(from, from + size + 1).map((row) => ({ ...row })) as Array<T & Record<string, Param>>;
       count = walk.total;
     }
   }

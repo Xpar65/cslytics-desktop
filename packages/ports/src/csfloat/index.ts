@@ -4,6 +4,7 @@ import type { CsfloatBuyOrderPort } from './buy-orders.js';
 import type { CsfloatInventoryPort } from './inventory.js';
 import type { CsfloatTradePort } from './trades.js';
 import type { CsfloatBudgetPort } from './budget.js';
+import type { CsfloatMarketPort } from './market.js';
 import type { CredentialVault } from '../vault.js';
 
 export type * from './account.js';
@@ -12,6 +13,7 @@ export type * from './buy-orders.js';
 export type * from './inventory.js';
 export type * from './trades.js';
 export type * from './budget.js';
+export type * from './market.js';
 
 /**
  * Everything one CSFloat connection needs, composed once per process.
@@ -26,6 +28,11 @@ export type CsfloatPorts = {
   buyOrders: CsfloatBuyOrderPort;
   inventory: CsfloatInventoryPort;
   trades: CsfloatTradePort;
+  /**
+   * CSFloat's public market for a name, read with the account's key for the Items page. Optional:
+   * a host that composes none answers that the market cannot be read, and nothing else changes.
+   */
+  market?: CsfloatMarketPort;
   vault: CredentialVault;
   /**
    * The shared request counter (`budget.ts`). Optional: a process that composes none is always

@@ -14,6 +14,8 @@ import { stagedMarks, type StagedUnit } from './staged-marks.js';
 import { ageLabel, bookChanges, liveness, midOf, type BookChanges, type LevelChange, type Move } from './live-book.js';
 import { PriceChart, type ChartSeries } from './PriceChart.js';
 import { formatDateTime } from '../../lib/time.js';
+import { VenueMark } from '../../components/VenueMark.js';
+import type { VenueId } from '../../lib/marketplaces.js';
 
 /**
  * The Items page's parts (portfolio and pricing plan §7): the quote in the header, the order book
@@ -68,7 +70,7 @@ export function Quote({ page, changes }: { page: Loaded<ItemPage>; changes: Book
   );
 }
 
-function Figure({ label, tone, testId, cents, currency, converted, move, read, minor }: {
+export function Figure({ label, tone, testId, cents, currency, converted, move, read, minor }: {
   label: string; tone?: 'ask' | 'bid' | undefined; testId: string; cents: number | null; currency: number; converted: ItemPage['converted']['mid'];
   move: Move; read: string; minor?: boolean | undefined;
 }): React.JSX.Element {
@@ -128,8 +130,8 @@ export function BookPanel({ page, changes }: { page: Loaded<ItemPage>; changes: 
   return (
     <Panel className="items-panel items-book">
       <PanelHeader
-        title="Order book"
-        icon="layers"
+        title="Steam order book"
+        mark={<VenueMark venue="steam" size={16} decorative />}
         subtitle={page.state === 'loading' ? <Skeleton width={90} height={12} /> : book ? <LiveMark book={book} /> : null}
       />
       <div className="panel-body" data-testid="item-book" data-state={page.state === 'ready' ? (book ? 'book' : absent ? 'absent' : 'waiting') : page.state} data-currency={code || undefined} data-observed-at={book?.observedAt}>
@@ -208,13 +210,13 @@ export function ChartSkeleton({ testId, height }: { testId?: string | undefined;
   );
 }
 
-type Span = '7d' | '30d' | '90d' | '1y' | 'all';
-const SPANS: ReadonlyArray<{ id: Span; days: number | null }> = [
+export type Span = '7d' | '30d' | '90d' | '1y' | 'all';
+export const SPANS: ReadonlyArray<{ id: Span; days: number | null }> = [
   { id: '7d', days: 7 }, { id: '30d', days: 30 }, { id: '90d', days: 90 }, { id: '1y', days: 365 }, { id: 'all', days: null }
 ];
 
 /** The span's start, counted back from the series' own last point rather than the clock: a series fetched yesterday still has 90 days. */
-function since(end: number, span: Span): number {
+export function since(end: number, span: Span): number {
   const days = SPANS.find((option) => option.id === span)?.days ?? null;
   return days === null ? -Infinity : end - days * DAY_S;
 }
@@ -257,8 +259,8 @@ export function HistoryPanel({ history, page }: { history: Loaded<ItemHistory>; 
   return (
     <Panel className="items-panel items-history">
       <PanelHeader
-        title="Price history"
-        icon="trending-up"
+        title="Steam price history"
+        mark={<VenueMark venue="steam" size={16} decorative />}
         subtitle={history.state === 'loading' && mode === 'sales'
           ? <Skeleton width={120} height={12} />
           : mode === 'sales'
@@ -298,26 +300,26 @@ export function HistoryPanel({ history, page }: { history: Loaded<ItemHistory>; 
   );
 }
 
-type Venue = 'steam' | 'csfloat';
-const VENUES: ReadonlyArray<{ id: Venue; label: string }> = [{ id: 'steam', label: 'Steam' }, { id: 'csfloat', label: 'CSFloat' }];
 const LAYERS: ReadonlyArray<{ id: keyof CurveLayers; label: string }> = [
   { id: 'fair', label: 'Fair' }, { id: 'ask', label: 'Ask' }, { id: 'bid', label: 'Bid' }, { id: 'listings', label: 'Listings' }
 ];
 const NO_STAGED: readonly StagedUnit[] = [];
 
 /**
- * The published float curves for every wear of the item, from Steam or CSFloat. An item with no
- * float, a case or a sticker, has no curve and no panel. Each wear's curve is its own fetch, which
+ * The published float curves for every wear of the item, for the market the page shows: Steam's or
+ * CSFloat's, chosen once for the whole page. An item with no float, a case or a sticker, has no
+ * curve and no panel. Each wear's curve is its own fetch, which
  * main caches for a day, so switching venue or coming back costs nothing the second time. The
  * units of this name staged in a listing workspace are marked on it at the prices typed for them.
  */
-export function CurvePanel({ name, variants, staged = NO_STAGED }: {
+export function CurvePanel({ name, variants, venue, staged = NO_STAGED }: {
   name: string;
+  /** The page's market: whose listings the curve is computed from. */
+  venue: VenueId;
   variants: ItemVariants | null;
   /** Staged in a listing workspace, of any name; the curve marks the ones of its own. */
   staged?: readonly StagedUnit[] | undefined;
 }): React.JSX.Element | null {
-  const [venue, setVenue] = useState<Venue>('steam');
   const { fx } = useCurrency();
   const [layers, setLayers] = useState<CurveLayers>({ fair: true, ask: false, bid: false, listings: true });
   const [log, setLog] = useState(true);
@@ -361,10 +363,9 @@ export function CurvePanel({ name, variants, staged = NO_STAGED }: {
   return (
     <Panel className="items-panel items-curve">
       <PanelHeader
-        title="Float curve"
-        icon="activity"
+        title={venue === 'csfloat' ? 'CSFloat float curve' : 'Steam float curve'}
+        mark={<VenueMark venue={venue} size={16} decorative />}
         subtitle={own ? <span title={own.computedAt ? `Computed ${formatDateTime(own.computedAt)} by CSlytics from ${own.venue === 'steam' ? 'Steam' : 'CSFloat'} listings` : undefined}>{own.currency}{own.computedAt ? ` · ${freshness(own.computedAt, new Date()).label}` : ''}</span> : null}
-        actions={<Segmented label="Venue" value={venue} onChange={setVenue} options={VENUES} />}
       />
       <div className="panel-body" data-testid="item-curve" data-state={state} data-venue={venue}>
         {state === 'loading' ? <ChartSkeleton testId="item-curve-skeleton" height={300} /> : null}

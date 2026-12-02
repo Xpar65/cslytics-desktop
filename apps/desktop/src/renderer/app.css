@@ -282,6 +282,19 @@ a { color: var(--cs-accent-text); }
 .nav-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nav-count { font-size: 11px; font-variant-numeric: tabular-nums; color: var(--cs-text-faint); padding: 1px 6px; border-radius: var(--cs-radius-full); background: var(--cs-wash); }
 .nav-item[data-selected='true'] .nav-count { color: var(--cs-accent-text); background: var(--cs-accent-wash); }
+/* What waits on the person (the offers to accept beside Trades): a filled accent circle, not a count's
+   quiet pill. Collapsed, the sidebar keeps it on the icon's corner rather than hiding it with the counts. */
+.nav-waiting {
+  flex: none; display: inline-grid; place-items: center;
+  min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
+  background: var(--cs-accent); color: var(--cs-text-on-accent);
+  font-size: 10.5px; font-weight: 700; line-height: 1;
+  animation: cs-scale-in var(--cs-dur) var(--cs-ease-out) both;
+}
+.sidebar[data-collapsed='true'] .nav-waiting {
+  position: absolute; top: 2px; left: calc(50% + 3px);
+  min-width: 15px; height: 15px; padding: 0 3px; font-size: 9px;
+}
 
 .sidebar-foot { margin-top: auto; display: flex; flex-direction: column; gap: 2px; padding-top: 12px; border-top: 1px solid var(--cs-border-faint); }
 .sidebar-foot .nav-item { font-size: 13px; }
@@ -1294,6 +1307,38 @@ a { color: var(--cs-accent-text); }
 .wallet-card .value-lines { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--cs-border-faint); }
 @media (max-width: 720px) { .wallet-figures { grid-template-columns: minmax(0, 1fr); gap: 10px; } }
 
+/*
+ * Money on the market, one card per kind and one column per marketplace inside it: each venue's
+ * mark, count and figure apart, because a Steam listing's figure is what the seller receives and a
+ * CSFloat listing's what the buyer pays, in different currencies.
+ */
+.market-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 10px; }
+.markets-card {
+  min-width: 0; padding: 16px 18px;
+  border: 1px solid var(--cs-border); border-top: 2px solid var(--cs-border); border-radius: var(--cs-radius-lg);
+  background: var(--cs-surface);
+  transition: border-color var(--cs-dur-fast);
+}
+.markets-card[data-hue='wallet'] { border-top-color: var(--cs-hold-wallet); }
+.markets-card[data-hue='listed'] { border-top-color: var(--cs-hold-listed); }
+.markets-card:hover { border-color: var(--cs-border-strong); }
+.markets-card[data-hue='wallet']:hover { border-top-color: var(--cs-hold-wallet); }
+.markets-card[data-hue='listed']:hover { border-top-color: var(--cs-hold-listed); }
+.markets-split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-top: 12px; }
+.markets-venue { min-width: 0; }
+.markets-venue + .markets-venue { padding-left: 18px; border-left: 1px solid var(--cs-border-faint); }
+.markets-venue-head { display: flex; align-items: center; gap: 6px; min-width: 0; margin-bottom: 6px; font-size: 12.5px; }
+.markets-venue-name { font-weight: 600; color: var(--cs-text); }
+.markets-venue-count { margin-left: auto; color: var(--cs-text-faint); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.markets-venue .metric-value { font-family: var(--cs-font-display); font-size: 20px; font-weight: 600; line-height: 1.15; letter-spacing: -0.01em; color: var(--cs-text-strong); overflow-wrap: anywhere; }
+.markets-venue .metric-value[data-count]:not([data-count='1']) { font-size: 16px; }
+.markets-venue[data-known='false'] .wallet-unknown { margin-top: 4px; }
+.markets-venue .value-lines { margin-top: 8px; }
+@media (max-width: 720px) {
+  .markets-split { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .markets-venue + .markets-venue { padding-left: 0; padding-top: 12px; border-left: 0; border-top: 1px solid var(--cs-border-faint); }
+}
+
 .value-card { border-top: 2px solid var(--cs-border); }
 .value-card[data-hue='wallet'] { border-top-color: var(--cs-hold-wallet); }
 .value-card[data-hue='listed'] { border-top-color: var(--cs-hold-listed); }
@@ -2055,6 +2100,8 @@ a { color: var(--cs-accent-text); }
 /* The fold is the card's width, under the picture and its text, not squeezed into the text column. */
 .roster-detail { flex-wrap: wrap; }
 .roster-detail > .item-facts { flex: 1 0 100%; margin-top: 2px; }
+/* The foot of a roster longer than one drawn page: how far it is drawn, and a way to draw more. */
+.roster-more { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 4px 2px 8px; font-size: 12px; }
 
 /* The verb, before its details. Six groups never appear at once — a main-inventory item offers
    three — so they wrap as a small grid of equal cards rather than compressing into a strip that
@@ -2773,8 +2820,16 @@ button.notification-row:focus-visible { outline: 2px solid var(--cs-accent-ink);
   cursor: pointer;
   transition: background-color var(--cs-dur-fast);
 }
+/* Only an offer waiting on the person stands out (`TradeRank` 4): on the accent wash with the accent bar,
+   and tagged. The list puts them first; every other pending trade waits on someone else. */
+.trade-row[data-rank='4'] { background: var(--cs-accent-wash); border-left-color: var(--cs-accent); }
 .trade-row:hover { background: var(--cs-hover); }
-.trade-row[data-selected='true'] { background: var(--cs-accent-wash); border-left-color: var(--cs-accent); }
+.trade-row[data-selected='true'] { background: var(--cs-accent-wash); border-left-color: var(--cs-accent); box-shadow: inset 0 0 0 1px var(--cs-accent-border); }
+.trade-row-waiting {
+  flex: none; padding: 0 6px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 600; line-height: 16px;
+  background: var(--cs-accent); color: var(--cs-text-on-accent);
+}
 .trade-row:focus-visible { outline: 2px solid var(--cs-accent-ink); outline-offset: -2px; }
 /* A row's pictures: its first item on a card, a second card tucked behind it when the trade holds more
    than one, and an ellipsis past two. Item art is cut out, so each sits on its own card rather than
@@ -2804,7 +2859,7 @@ button.notification-row:focus-visible { outline: 2px solid var(--cs-accent-ink);
 .trade-row-text { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 0; }
 .trade-row-title { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .trade-row-meta { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--cs-text-muted); white-space: nowrap; overflow: hidden; }
-.trade-row-meta > span:not(.trade-stage) { overflow: hidden; text-overflow: ellipsis; }
+.trade-row-meta > span:not(.trade-stage):not(.trade-row-waiting) { overflow: hidden; text-overflow: ellipsis; }
 /* Past two items the count says how many, and it keeps its width: the age gives way first. */
 .trade-row-meta > .trade-row-count { flex: none; }
 .trade-row-account { flex: none; }
@@ -2851,6 +2906,10 @@ button.notification-row:focus-visible { outline: 2px solid var(--cs-accent-ink);
 .trade-state[data-tone='positive'] { box-shadow: inset 3px 0 0 var(--cs-positive); }
 .trade-state .icon, .trade-state .stage-icon { flex: none; margin-top: 2px; }
 .trade-state-headline { color: var(--cs-text); font-weight: 500; }
+/* Accept and Decline on a received offer, under its state; the reason a last answer failed under them. */
+.trade-answer-block { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.trade-answer { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; color: var(--cs-text-muted); }
+.trade-answer-question { font-weight: 600; color: var(--cs-text-strong); }
 .trade-details .item-facts-tools { top: -28px; }
 .trade-timeline { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
 .trade-timeline li { display: flex; gap: 10px; align-items: baseline; }
@@ -2942,8 +3001,28 @@ button.notification-row:focus-visible { outline: 2px solid var(--cs-accent-ink);
 .items-holding { color: var(--cs-text); }
 .items-holding[data-held="false"] { color: var(--cs-text-faint); }
 
+/*
+ * The market the page shows, above its quote: Steam or CSFloat by icon and name. CSFloat with no key
+ * in view is the way to one, its mark greyed until hovered, as a venue's plus is elsewhere. Every
+ * panel under the header carries the market's hue on its top edge, so which market a figure is from
+ * is never a matter of reading the title.
+ */
+.items-head-side { display: grid; justify-items: end; gap: 12px; margin-left: auto; }
+.items-market .segmented-item { padding: 6px 12px; font-size: 13px; }
+.items-market-add { color: var(--cs-text-faint); }
+.items-market-add .venue-mark { opacity: 0.55; filter: grayscale(1); transition: opacity var(--cs-dur-fast), filter var(--cs-dur-fast); }
+.items-market-add:hover:not(:disabled) .venue-mark, .items-market-add:focus-visible .venue-mark { opacity: 1; filter: none; }
+.items-market-key { display: inline-flex; align-items: center; gap: 2px; padding: 1px 6px; border-radius: var(--cs-radius-full); background: var(--cs-wash); font-size: 11px; color: var(--cs-text-muted); }
+.items-market-add:hover:not(:disabled) .items-market-key { background: var(--cs-accent-wash); color: var(--cs-accent-text); }
+.items-grid[data-venue='steam'] > .items-panel { border-top: 2px solid var(--cs-hold-wallet); }
+.items-grid[data-venue='csfloat'] > .items-panel { border-top: 2px solid var(--cs-hold-csfloat); }
+/* A CSFloat listing is one item: its float where a level's bar would be, its price beside it. */
+.items-listing { grid-template-columns: minmax(0, 1fr) auto; }
+.items-listing > .items-listing-float { text-align: left; }
+.items-constrained { margin-left: 2px; color: var(--cs-text-faint); }
+
 /* The quote: ask and bid large, the mid smaller; each code smaller after its amount, never dropped. */
-.items-quote { display: flex; align-items: flex-end; gap: 28px; margin-left: auto; }
+.items-quote { display: flex; align-items: flex-end; gap: 28px; }
 .items-figure { display: grid; gap: 4px; }
 .items-figure .holdings-label { margin-bottom: 0; }
 .items-figure[data-tone="ask"] .holdings-label { color: var(--cs-negative); }
@@ -2968,7 +3047,7 @@ button.notification-row:focus-visible { outline: 2px solid var(--cs-accent-ink);
 .items-grid > .items-curve { grid-area: curve; }
 @media (max-width: 1100px) {
   .items-grid { grid-template-columns: minmax(0, 1fr); grid-template-areas: "history" "book" "curve"; }
-  .items-quote { margin-left: 0; }
+  .items-head-side { margin-left: 0; justify-items: start; }
 }
 
 .items-actions { display: inline-flex; align-items: center; gap: 10px; }
@@ -3080,6 +3159,51 @@ button.notification-row:focus-visible { outline: 2px solid var(--cs-accent-ink);
 .price-chart-tooltip-staged { display: flex; align-items: center; gap: 5px; }
 .price-chart-tooltip-staged > .icon { color: var(--cs-accent); }
 .price-chart-empty { padding: 24px; text-align: center; color: var(--cs-text-faint); font-size: 12px; }
+
+/*
+ * The stacked chart: the price chart's frame, grid and tooltip, with bands for lines and its key
+ * under the plot. A band is a wash of its hue so the gridlines and its neighbours stay legible; the
+ * line on its upper edge carries the hue at full strength. A textured band is a fainter wash under
+ * stripes of the same hue. Pointing at a band or its row dims the rest, as the category ring does.
+ * A key's row is one unit: its figure follows its name and the slack comes after it, so across a
+ * row of keys a figure is never nearer the next band's name than its own.
+ */
+.stack-chart { display: grid; gap: 10px; min-width: 0; }
+.stack-chart-band { fill-opacity: 0.42; transition: fill-opacity var(--cs-dur) var(--cs-ease); }
+.stack-chart-band[data-textured] { fill-opacity: 0.16; }
+.stack-chart-band[data-dim] { fill-opacity: 0.1; }
+.stack-chart-texture { opacity: 0.6; pointer-events: none; transition: opacity var(--cs-dur) var(--cs-ease); }
+.stack-chart-texture[data-dim] { opacity: 0.15; }
+.stack-chart-edge { fill: none; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; pointer-events: none; transition: opacity var(--cs-dur) var(--cs-ease); }
+.stack-chart-edge[data-dim] { opacity: 0.25; }
+.stack-chart-cursor { pointer-events: none; }
+.stack-chart-dot { width: 8px; height: 8px; border-radius: 2px; flex: none; background: var(--stack-hue); }
+.stack-chart-dot[data-textured] { background: repeating-linear-gradient(45deg, var(--stack-hue) 0 1.5px, transparent 1.5px 3px); box-shadow: inset 0 0 0 1px var(--stack-hue); }
+.stack-chart-tooltip { min-width: 200px; max-width: 300px; }
+.stack-chart-tooltip-total { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 4px; padding-bottom: 4px; border-bottom: 1px solid var(--cs-border-faint); }
+.stack-chart-tooltip-total .num { font-weight: 600; color: var(--cs-text-strong); }
+.stack-chart-tooltip-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; gap: 6px; }
+.stack-chart-tooltip-row .price-chart-tooltip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stack-chart-share { min-width: 4ch; text-align: right; color: var(--cs-text-faint); }
+.stack-chart-legend { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr)); gap: 2px 28px; margin: 0; padding: 0; list-style: none; }
+.stack-chart-row { display: grid; grid-template-columns: auto minmax(0, max-content) auto auto; justify-content: start; align-items: center; gap: 8px; padding: 3px 6px; margin: 0 -6px; border-radius: var(--cs-radius-sm); font-size: 12.5px; transition: opacity var(--cs-dur) var(--cs-ease), background var(--cs-dur) var(--cs-ease); }
+.stack-chart-row:hover { background: var(--cs-hover); }
+.stack-chart-row[data-dim] { opacity: 0.45; }
+.stack-chart-row-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--cs-text); }
+.stack-chart-row .num { color: var(--cs-text-strong); }
+.stack-chart-row .stack-chart-share { color: var(--cs-text-faint); }
+
+/*
+ * Value over time: the lines, then one row holding the breakdown's control and the wallets' toggle
+ * and, once the breakdown is open, its basis; the bands under that. The range, wallets and basis
+ * buttons are the Items page's span buttons (`.items-span`). The line in place of a chart with too
+ * little history is quiet: it is not a fault.
+ */
+.value-history-empty { padding: 18px 0 14px; text-align: center; font-size: 12.5px; color: var(--cs-text-faint); }
+.value-history-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.value-history-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; }
+.value-history-view { display: inline-flex; align-items: center; gap: 4px; margin-left: -9px; }
+.value-history-breakdown { margin-top: 12px; padding-top: 14px; border-top: 1px solid var(--cs-border-faint); }
 
 /* A chart's skeleton: the same height, gridlines and axis, a shimmer where the line will be. */
 .chart-skeleton { display: grid; gap: 8px; }

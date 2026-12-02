@@ -56,8 +56,11 @@ export function PagedGrid<T>({ load, render, rowKey, onRows, emptyTitle = 'Nothi
   load: (cursor?: string) => Promise<PageEnvelope<T>>;
   render: (row: T, index: number) => React.ReactNode;
   rowKey: (row: T) => string;
-  /** Every loaded row, so range-select spans pages that have been scrolled in. */
-  onRows?: ((rows: T[]) => void) | undefined;
+  /**
+   * Every loaded row, so range-select spans pages that have been scrolled in. `complete` says the
+   * last page has been read, so a row missing from `rows` is missing from the whole read.
+   */
+  onRows?: ((rows: T[], read: { complete: boolean }) => void) | undefined;
   emptyTitle?: string | undefined;
   emptyHint?: React.ReactNode | undefined;
   header?: React.ReactNode | undefined;
@@ -108,7 +111,7 @@ export function PagedGrid<T>({ load, render, rowKey, onRows, emptyTitle = 'Nothi
       const next = append ? [...cacheRef.current, entry] : [entry];
       cacheRef.current = next;
       setCache(next);
-      onRowsRef.current?.(next.flatMap((item) => item.page.rows));
+      onRowsRef.current?.(next.flatMap((item) => item.page.rows), { complete: !page.hasNext });
       if (!append) {
         setTop(0);
         if (viewport.current) viewport.current.scrollTop = 0;

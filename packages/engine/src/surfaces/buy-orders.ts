@@ -75,8 +75,6 @@ export class BuyOrderService {
       }
       this.admit(accountId, request);
 
-      await this.context.ports.market.getTradeFeeTaxRate(accountId, request.billing);
-
       // A command of one hop, admitted with its own id; the action is the hop's (D3). One order
       // per name at a time: a second create for a name whose first is still in flight is refused.
       // The order itself is a `SUBMITTED` row of the one order table until a walk shows it (D4).

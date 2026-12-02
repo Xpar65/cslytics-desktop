@@ -66,8 +66,15 @@ export class StorageService {
         VALUES (?, ?, ?, ?, NULL, 'ACTIVE', ?)
         ON CONFLICT(account_id, casket_id) DO UPDATE SET label=excluded.label, contains_count=excluded.contains_count, label_obs=excluded.label_obs
       `);
-      for (const unit of units) statement.run(accountId, unit.casketId, unit.label, unit.containsCount, observationId);
-      database.touch(accountId, 'storage_unit');
+      // Every unit names this walk as the proof of its label (`label_obs`, which a rename is settled
+      // on), changed or not; only a unit that is new, renamed or recounted moves the revision.
+      let changed = 0;
+      for (const unit of units) {
+        if (this.unitChanged(database.storageUnit(accountId, unit.casketId), unit)) changed += 1;
+        statement.run(accountId, unit.casketId, unit.label, unit.containsCount, observationId);
+      }
+      if (changed > 0) database.touch(accountId, 'storage_unit', changed);
+      else database.saw(accountId, 'storage_unit');
       return observationId;
     });
 
@@ -133,11 +140,17 @@ export class StorageService {
         totalExpected: read.containsCount,
         ...(complete ? {} : { error: `casket-${read.completeness}` })
       });
+      // What the storage page shows of a unit: its count, its state, and whether its contents were
+      // last read whole (`contents_obs`). A read that changes none of them still becomes the unit's
+      // latest read of its contents, and moves no revision.
+      const before = database.statement(`SELECT u.contains_count, u.state, COALESCE((SELECT o.complete FROM observation o WHERE o.id=u.contents_obs), 0) AS complete
+        FROM storage_unit u WHERE u.account_id=? AND u.casket_id=?`).get(accountId, casketId) as { contains_count: number; state: string; complete: number } | undefined;
       database.raw().prepare(`
         UPDATE storage_unit SET contains_count=?, contents_obs=?, state=CASE WHEN ? >= ? THEN 'FULL' ELSE state END
         WHERE account_id=? AND casket_id=?
       `).run(read.containsCount, observationId, read.containsCount, CASKET_CAPACITY, accountId, casketId);
-      database.touch(accountId, 'storage_unit');
+      if (before && this.contentsChanged(before, read.containsCount, complete)) database.touch(accountId, 'storage_unit');
+      else if (before) database.saw(accountId, 'storage_unit');
 
       const owned = read.items.filter((item) => !isSyntheticGcItem(item));
       this.persistCasketContents(accountId, casketId, owned, observationId, complete);
@@ -352,6 +365,22 @@ export class StorageService {
   /** The group key seam (holdings plan D4). A saboteur that pools by def index overrides it. */
   protected stackKey(item: RawEconItem): string {
     return groupKey(item);
+  }
+
+  /**
+   * Whether the unit list's read of a unit changes what the record holds of it: a unit it never
+   * held, a new name or a new count. Isolated so a saboteur can count every unit of every walk.
+   */
+  protected unitChanged(before: { label: string | null; contains_count: number | null } | undefined, unit: { label: string | null; containsCount: number }): boolean {
+    return !before || before.label !== unit.label || before.contains_count !== unit.containsCount;
+  }
+
+  /**
+   * Whether a read of a unit's contents changes what the storage page shows of it: its count, its
+   * state, or whether its contents were last read whole. Isolated beside `unitChanged`.
+   */
+  protected contentsChanged(before: { contains_count: number; state: string; complete: number }, containsCount: number, complete: boolean): boolean {
+    return before.contains_count !== containsCount || before.complete !== (complete ? 1 : 0) || (containsCount >= CASKET_CAPACITY && before.state !== 'FULL');
   }
 
   /**

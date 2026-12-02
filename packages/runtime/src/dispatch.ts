@@ -8,7 +8,7 @@ export type RuntimeDispatch = (command: RuntimeCommand) => Promise<unknown>;
 export function createRuntimeDispatch(engine: TradingEngine, hasStoredCredential: (id: string) => Promise<boolean>): RuntimeDispatch {
 async function dispatch(command: RuntimeCommand): Promise<unknown> {
   switch (command.type) {
-    case 'csfloat.page': return engine.views.csfloatPage(command.accountId,command.book,command.cursor);
+    case 'csfloat.page': return engine.views.csfloatPage(command.accountId,command.book,command.cursor,command.states);
     case 'csfloat.overview': return engine.views.csfloatOverview(command.accountId);
     case 'csfloat.protection': return engine.setMarketplaceProtection(command.enabled);
     case 'csfloat.refresh': {
@@ -417,10 +417,24 @@ async function dispatch(command: RuntimeCommand): Promise<unknown> {
       if (engine.database.latestAttempt(action.id)) return { kind: 'SUBMITTED', evidence: 'replay-of-an-admitted-command', raw: { actionId: action.id, state: action.state } };
       return engine.executeCancelBuyOrder(action.id);
     }
+    case 'tradeOffer.respond': {
+      const action = engine.queueOfferResponse(command.accountId, command.offerId, command.response);
+      return engine.executeOfferResponse(action.id);
+    }
     case 'portfolio.read': return engine.portfolio(command.accountIds);
     // The account's own read of a book, from its port and kept by nothing: the one price that
     // passes through here (portfolio and pricing plan D17). The engine has no verb for it.
     case 'steam.orderBook': return engine.ports.market.getOrderBook(command.accountId, command.name);
+    // CSFloat's public market with the account's key: the same pass-through, by the key in use.
+    case 'csfloat.market': {
+      const port = engine.ports.csfloat?.market;
+      if (!port) return { kind: 'unsupported' };
+      const credential = engine.csfloatAccount.credentialInUse(command.accountId);
+      if (credential === null) return { kind: 'no-key' };
+      if (command.part === 'listings') return port.listings(command.accountId, credential, command.name);
+      if (command.part === 'bids') return port.bids(command.accountId, credential, command.name);
+      return port.sales(command.accountId, credential, command.name, command.paintIndex ?? null);
+    }
     case 'session.status': {
       const rows = [];
       for (const accountId of command.accountIds) {
@@ -440,8 +454,15 @@ async function dispatch(command: RuntimeCommand): Promise<unknown> {
       // sign it in, and an account left signed out stays that way until someone connects it.
       const refreshed: Record<string, readonly string[]> = {};
       const kept = new Set(engine.reads.keptCurrent());
+      // Only what the caller named reaches the broker: a command with none of these fields is the button's refresh.
+      const options = {
+        ...(command.surfaces === undefined ? {} : { surfaces: command.surfaces }),
+        ...(command.maxAgeMs === undefined ? {} : { maxAgeMs: command.maxAgeMs }),
+        ...(command.unasked === undefined ? {} : { unasked: command.unasked }),
+        ...(command.contents === undefined ? {} : { contents: command.contents })
+      };
       for (const accountId of command.accountIds) {
-        if (kept.has(accountId)) refreshed[accountId] = await engine.refreshNow(accountId);
+        if (kept.has(accountId)) refreshed[accountId] = await engine.refreshNow(accountId, options);
       }
       return refreshed;
     }

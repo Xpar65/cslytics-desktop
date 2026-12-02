@@ -102,6 +102,11 @@ export const RETRY_POLICY: Readonly<Record<string, RetryPolicy>> = {
   // own orchestrator would be the sender; flipping this row is the day that is wanted.
   CSFLOAT_CANCEL: { resend: 'never' },
   CSFLOAT_REPRICE: { resend: 'never' },
+  // A person's answer to an offer they received (requirements §3.7.2, TRD-RESP-01): proved not to
+  // have landed, it fails with the reason and the offer offers its buttons again. Nothing answers an
+  // offer for the person a second time on its own; they may have changed their mind meanwhile.
+  ACCEPT_TRADE_OFFER: { resend: 'never' },
+  DECLINE_TRADE_OFFER: { resend: 'never' },
   // A confirmation is a tap, and a second tap on what is already confirmed changes nothing, so it
   // earns the full schedule. Its owner presses every due one of an account in one call (D12).
   CONFIRM: { resend: 'owner', owner: 'the confirmation service', limit: CONFIRM_RETRY_DELAYS_MS.length + 1, delaysMs: CONFIRM_RETRY_DELAYS_MS },

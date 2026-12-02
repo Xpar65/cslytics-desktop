@@ -10,11 +10,11 @@ import { InventoryService } from './surfaces/inventory.js';
 import { StorageService } from './surfaces/storage.js';
 import { MarketService, type MarketSyncResult } from './surfaces/market.js';
 import { BUY_ORDER_STATUS_SURFACE, BuyOrderService, type BuyOrderCommandOptions, type BuyOrderCreated } from './surfaces/buy-orders.js';
-import { TradeService, type TradeSyncResult } from './surfaces/trades.js';
+import { OFFER_RESPONSE_ACTIONS, TradeService, type OfferResponse, type TradeSyncResult } from './surfaces/trades.js';
 import { EngineViews, type AccountHoldings, type MarketView, type PlannedAction } from './read/views.js';
 import { ListingPlanner } from './policy/listing-planner.js';
 import { ConvergenceService, type ConvergenceServices } from './orchestrate/convergence.js';
-import { ReadBroker, type Reading, type ReadOutcome, type ReadServices, type RefreshNotice, type RefreshStatus } from './orchestrate/reads.js';
+import { ReadBroker, type Reading, type ReadOutcome, type ReadServices, type RefreshNotice, type RefreshOptions, type RefreshStatus } from './orchestrate/reads.js';
 import { SettleService, type SettleServices, type Settling, type WakeDrivers } from './orchestrate/settle.js';
 import { OrderService, STEAM_PROFILE, type VenueProfile } from './surfaces/orders.js';
 import type { VenueOrderRow } from './db/orders.js';
@@ -178,6 +178,7 @@ export class TradingEngine {
     const settling: Settling = {
       settleNow: (accountId) => this.settler.settleNow(accountId),
       settled: (accountId) => this.settler.settled(accountId),
+      held: (accountId) => this.settler.held(accountId),
       hold: (accountId, work) => this.settler.hold(accountId, work)
     };
     // Every read is a need of the broker, built further down over services every bag below shares.
@@ -215,6 +216,8 @@ export class TradingEngine {
     this.retention = overrides.retention?.(database) ?? new RetentionStore(database);
     // Resolved at call time: the command service is built further down, over the same surfaces.
     const driving: Driving = { dispatch: (commandId) => this.commands.dispatch(commandId), dispatching: () => this.commands.dispatchingCommands() };
+    this.accountPurge = overrides.accountPurge?.(database) ?? new AccountPurgeStore(database);
+    this.retention = overrides.retention?.(database) ?? new RetentionStore(database);
     const transferServices = { planner: overrides.transferPlanner?.(this.context) ?? new TransferPlanner(this.context), trades:this.tradeService, inventory:this.inventoryService, storage:this.storageService, reads: reading, commands: driving };
     this.transfers = overrides.transfers?.(this.context,transferServices) ?? new TransferService(this.context,transferServices);
     const now = (): string => this.context.now();
@@ -229,6 +232,7 @@ export class TradingEngine {
     const confirmationServices: ConfirmationServices = { repost: (actionId) => this.buyOrderService.repost(actionId) };
     this.confirmations = overrides.confirmations?.(this.context, confirmationServices) ?? new ConfirmationService(this.context, confirmationServices);
     const settleServices: SettleServices = { storage: this.storageService, market: this.marketService, buyOrders: this.buyOrderService, inGameStore: this.inGameStore,
+      trades: this.tradeService,
       csfloat: { reconcileSelling: (accountId) => this.csfloatSelling.reconcile(accountId), reconcileBuying: (accountId) => this.csfloatBuying.reconcile(accountId) },
       confirmations: { reconcile: (accountId) => this.confirmations.reconcile(accountId) } };
     const wake: WakeDrivers = (accountId, surfaces) => this.wakeDrivers(accountId, surfaces);
@@ -240,7 +244,9 @@ export class TradingEngine {
       CREATE_BUY_ORDER: this.buyOrderService, CANCEL_BUY_ORDER: this.buyOrderService,
       STORE_IN_CASKET: this.storageService, RETRIEVE_FROM_CASKET: this.storageService, RENAME_CASKET: this.storageService,
       CSFLOAT_CANCEL: this.csfloatSelling, CSFLOAT_REPRICE: this.csfloatSelling,
-      CONFIRM: this.confirmations
+      CONFIRM: this.confirmations,
+      // A person's answer to an offer they received (requirements §3.7.2), proved by the offers walk.
+      [OFFER_RESPONSE_ACTIONS.accept]: this.tradeService, [OFFER_RESPONSE_ACTIONS.decline]: this.tradeService
     };
     const demand = (accountId: AccountId, provedByDispatch: readonly string[]) => proofDemand(this.database, accountId, proofOwners, [this.marketService.orders], provedByDispatch);
     // One sender per kind whose `RETRY_POLICY` row names the service: the same executor the
@@ -454,10 +460,11 @@ export class TradingEngine {
    * `Refresh now` for one account: a person need for every scope, past every hold but not past
    * the budget. This is what the window's button became. It is no longer the only path to current
    * data — the broker keeps every signed-in account current on its own — which is the whole point
-   * of the continuous-freshness plan.
+   * of the continuous-freshness plan. A caller that wants less says so in `options` (`RefreshOptions`); with none it
+   * is the button.
    */
-  async refreshNow(accountId: AccountId) {
-    const surfaces = await this.reads.refreshNow(accountId);
+  async refreshNow(accountId: AccountId, options: RefreshOptions = {}) {
+    const surfaces = await this.reads.refreshNow(accountId, options);
     await this.settler.settled(accountId);
     return surfaces;
   }
@@ -751,6 +758,16 @@ export class TradingEngine {
 
   executeCancelBuyOrder(actionId: string): Promise<MutationOutcome> {
     return this.buyOrderService.executeCancel(actionId);
+  }
+
+  /** A person accepts or declines an offer they received: admitted as a command of one hop, or refused with the reason (requirements §3.7.2). */
+  queueOfferResponse(accountId: AccountId, offerId: string, response: OfferResponse): ActionRow {
+    return this.tradeService.queueOfferResponse(accountId, offerId, response);
+  }
+
+  /** Sends an admitted answer once; a later walk of the offers settles it, never Steam's reply. */
+  executeOfferResponse(actionId: string): Promise<MutationOutcome> {
+    return this.tradeService.executeOfferResponse(actionId);
   }
 
   /** Asks Steam's per-order counter about every open buy order, posts what filled, and tells the window (N-BUY-20). */

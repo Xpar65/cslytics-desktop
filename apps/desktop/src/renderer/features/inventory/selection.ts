@@ -1,4 +1,5 @@
 import type { InventoryPageRow, SelectionSnapshot } from '@cslytics/engine';
+import { pressKeys, type TilePress } from '../../lib/tile-press.js';
 
 /**
  * What is selected, in one shape both views agree on.
@@ -60,19 +61,14 @@ export function isSelected(selection: InventorySelection, row: Pick<InventoryPag
   return (selection.rows[selectionKey(row)]?.quantity ?? 0) > 0;
 }
 
-/** How a tile was pressed. `toggle` is Ctrl, Cmd or the tile's own check; `range` is Shift. */
-export type TilePress = { toggle: boolean; range: boolean };
+export type { TilePress };
 
 /**
- * What one press on a tile does to the selection, answered the way a file manager answers it.
+ * What one press on a tile does to the selection: `pressKeys`, the rule Listings selects by too.
  *
- * A plain press selects that tile and nothing else. A toggle adds or removes it and keeps the
- * rest. A range selects from the anchor — the last tile pressed without Shift — to this one, in
- * place of the selection or, with a toggle, added to it; the anchor stays where it was, so a second
- * Shift press redraws the range from the same tile.
- *
- * `rows` is the order on screen. An anchor that is no longer in it — a new filter, a new sort —
- * leaves no range to mean, and the press is answered as though Shift were up.
+ * `rows` is the order on screen. A handle the press keeps keeps its own entry; one it adds is
+ * selected whole. A press always replaces a frozen selection, because the set it would add to is
+ * one only the engine holds.
  */
 export function pressTile(
   selection: InventorySelection,
@@ -81,15 +77,13 @@ export function pressTile(
   anchor: string | null,
   press: TilePress
 ): { selection: InventorySelection; anchor: string } {
-  const key = selectionKey(row);
-  const from = press.range && anchor !== null ? rows.findIndex((entry) => selectionKey(entry) === anchor) : -1;
-  const to = rows.findIndex((entry) => selectionKey(entry) === key);
-  if (from >= 0 && to >= 0) {
-    const [low, high] = from <= to ? [from, to] : [to, from];
-    let next: InventorySelection = press.toggle ? { rows: selection.rows } : emptyInventorySelection();
-    for (const member of rows.slice(low, high + 1)) next = withRow(next, member, 1);
-    return { selection: next, anchor: anchor! };
+  const pressed = pressKeys(Object.keys(selection.rows), rows.map(selectionKey), selectionKey(row), anchor, press);
+  const onScreen = new Map(rows.map((entry) => [selectionKey(entry), entry]));
+  let next = emptyInventorySelection();
+  for (const key of pressed.keys) {
+    const kept = selection.rows[key];
+    // A key the press added is the pressed row's, or one in the range, which is on screen.
+    next = kept ? { rows: { ...next.rows, [key]: kept } } : withRow(next, onScreen.get(key) ?? row, 1);
   }
-  if (press.toggle) return { selection: withRow(selection, row, isSelected(selection, row) ? 0 : 1), anchor: key };
-  return { selection: withRow(emptyInventorySelection(), row, 1), anchor: key };
+  return { selection: next, anchor: pressed.anchor };
 }

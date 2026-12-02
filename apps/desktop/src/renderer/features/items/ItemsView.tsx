@@ -3,12 +3,16 @@ import type { StoredBook } from '@cslytics/market-data';
 import type { ItemHistory, ItemPage, ItemVariants } from '../../../shared/market.js';
 import { Button, Empty, Panel, Segmented, Skeleton, Thumbnail } from '../../components/ui.js';
 import { browseChips, type FilterChip } from '../../components/filter-grammar.js';
+import { Icon } from '../../components/Icon.js';
+import { VenueMark } from '../../components/VenueMark.js';
+import type { VenueId } from '../../lib/marketplaces.js';
 import { engine } from '../../lib/engine.js';
 import { recentItems, rememberItem, type RecentItem } from '../../lib/recent-items.js';
 import { scrollParent } from '../../lib/scroll.js';
 import { CollectionSkins, CollectionTiles, useCollections } from './CollectionPanels.js';
 import { ItemBrowse, SkinTile } from './ItemBrowse.js';
 import { BookPanel, CurvePanel, HistoryPanel, Quote, useBookChanges, type Loaded } from './ItemPanels.js';
+import { CsfloatBookPanel, CsfloatHistoryPanel, CsfloatQuote, useCsfloatBook, useCsfloatSales, type CsfloatReach } from './CsfloatPanels.js';
 import { ItemSearch } from './ItemSearch.js';
 import type { StagedUnit } from './staged-marks.js';
 import { marketNameOf } from './variants.js';
@@ -30,10 +34,18 @@ import { marketNameOf } from './variants.js';
  * those is the rest of its collection, as tiles. Each part loads on its own behind a skeleton, so
  * a slow fetch never holds the others back.
  *
- * Every read here is local or main's cache: the book is live while the page is open, read on the
- * demand lane at Steam's own five-second cadence, and the series and curves are fetched at most
- * once a day per name. Nothing here mutates anything.
+ * The page shows one market at a time, Steam's by default or CSFloat's, chosen in the header and
+ * kept while the person moves from item to item: the quote, the order book, the price history and
+ * the float curve are all that market's, each panel named for it and marked with its icon. CSFloat's
+ * is read with the person's own CSFloat key; with none in view, choosing it opens Settings to add one.
+ *
+ * Every read here is local or main's cache: Steam's book is live while the page is open on Steam,
+ * read on the demand lane at Steam's own five-second cadence; CSFloat's is read once a minute; the
+ * series and curves are fetched at most once a day per name. Nothing here mutates anything.
  */
+
+/** The market a page shows. */
+export type Market = Extract<VenueId, 'steam' | 'csfloat'>;
 
 /** Steam's own cadence: its book changes about every five seconds, and its page reads it at that rate. */
 const WATCH_MS = 5_000;
@@ -42,7 +54,7 @@ const WATCH_FLOOR_MS = 1_000;
 /** How soon the page asks again when a read lands before the page's own first answer has. */
 const PAGE_PENDING_MS = 250;
 
-export function ItemsView({ name, chips, accountIds, onOpen, onBrowse, back, staged }: {
+export function ItemsView({ name, chips, accountIds, onOpen, onBrowse, back, staged, csfloat = { state: 'unknown' }, onAddVenue }: {
   /** The market name open, or `null` for the tiles: the chips' skins, or the items opened last. */
   name: string | null;
   /** The chips the grid is of. They outlast an item opened from it, so Back has tiles to return to. */
@@ -55,6 +67,10 @@ export function ItemsView({ name, chips, accountIds, onOpen, onBrowse, back, sta
   back?: { label: string; onBack: () => void } | null | undefined;
   /** Every unit staged in a listing workspace; the open item's curve marks the ones of its name. */
   staged?: readonly StagedUnit[] | undefined;
+  /** Whose CSFloat key reads CSFloat's market, or whom to add one for. */
+  csfloat?: CsfloatReach | undefined;
+  /** Opens one venue's page in Settings for one account: where a CSFloat key is added. */
+  onAddVenue?: ((accountId: string, venue: VenueId) => void) | undefined;
 }): React.JSX.Element {
   const browsing = chips.length > 0;
   const chipsKey = JSON.stringify(browseChips(chips));
@@ -78,6 +94,10 @@ export function ItemsView({ name, chips, accountIds, onOpen, onBrowse, back, sta
     ? { label: chips.length === 1 ? chips[0]!.text : 'results', onBack: () => onBrowse([...chips]) }
     : null;
   const goBack = back ?? toGrid;
+  // The market is the page's, not the item's: it stays as the person moves between items and tiers.
+  const [market, setMarket] = useState<Market>('steam');
+  const shown: Market = market === 'csfloat' && csfloat.state === 'ready' ? 'csfloat' : 'steam';
+  const addKey = (accountId: string): void => onAddVenue?.(accountId, 'csfloat');
 
   // Escape is Back, as it closes a drawer elsewhere, unless something on the page wants it first.
   // Read through a ref: where Back goes is worked out on every render, and the key is bound once.
@@ -126,7 +146,7 @@ export function ItemsView({ name, chips, accountIds, onOpen, onBrowse, back, sta
         />
       ) : null}
       {name !== null
-        ? <ItemDetail key={name} name={name} accountIds={accountIds} onOpen={onOpen} staged={staged} />
+        ? <ItemDetail key={name} name={name} accountIds={accountIds} onOpen={onOpen} staged={staged} market={shown} onMarket={setMarket} csfloat={csfloat} onAddKey={addKey} />
         : browsing ? null : <ItemsLanding onOpen={onOpen} onBrowse={browse} />}
     </div>
   );
@@ -166,8 +186,9 @@ function ItemsLanding({ onOpen, onBrowse }: { onOpen: (name: string) => void; on
   );
 }
 
-function ItemDetail({ name, accountIds, onOpen, staged }: {
+function ItemDetail({ name, accountIds, onOpen, staged, market, onMarket, csfloat, onAddKey }: {
   name: string; accountIds: readonly string[]; onOpen: (name: string) => void; staged?: readonly StagedUnit[] | undefined;
+  market: Market; onMarket: (market: Market) => void; csfloat: CsfloatReach; onAddKey: (accountId: string) => void;
 }): React.JSX.Element {
   const [variants, setVariants] = useState<ItemVariants | null>(null);
   const [page, setPage] = useState<Loaded<ItemPage>>({ state: 'loading' });
@@ -205,6 +226,8 @@ function ItemDetail({ name, accountIds, onOpen, staged }: {
   const pageRef = useRef(page);
   pageRef.current = page;
   useEffect(() => {
+    // Steam's book is followed only while the page shows Steam: CSFloat chosen, nothing is read here.
+    if (market !== 'steam') return undefined;
     let live = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const tick = async (): Promise<void> => {
@@ -229,14 +252,20 @@ function ItemDetail({ name, accountIds, onOpen, staged }: {
     };
     void tick();
     return () => { live = false; clearTimeout(timer); };
-  }, [name, scope]);
+  }, [name, scope, market]);
+
+  // CSFloat's book and sales, read with the account's key only while the page shows CSFloat.
+  const reader = market === 'csfloat' && csfloat.state === 'ready' ? csfloat.accountId : null;
+  const csfloatBook = useCsfloatBook(name, reader);
+  const csfloatSales = useCsfloatSales(name, reader);
+  const openSettings = (): void => { if (csfloat.state !== 'unknown') onAddKey(csfloat.accountId); };
 
   const answer = page.state === 'ready' ? page.value : null;
   const changes = useBookChanges(answer?.book ?? null);
   const current = variants?.variants.find((variant) => variant.name === name) ?? null;
 
   return (
-    <div className="items-detail">
+    <div className="items-detail" data-market={market}>
       <Panel className="items-head">
         <div className="panel-body items-head-body" data-testid="item-head">
           {variants ? <Thumbnail url={variants.imageUrl} name={name} size={76} /> : <Skeleton width={76} height={76} className="skeleton-square" />}
@@ -281,15 +310,26 @@ function ItemDetail({ name, accountIds, onOpen, staged }: {
               </div>
             ) : null}
           </div>
-          <Quote page={page} changes={changes} />
+          <div className="items-head-side">
+            <MarketSwitch value={market} onChange={onMarket} csfloat={csfloat} onAddKey={onAddKey} />
+            {market === 'steam' ? <Quote page={page} changes={changes} /> : <CsfloatQuote book={csfloatBook} />}
+          </div>
         </div>
       </Panel>
 
-      <div className="items-grid">
-        <HistoryPanel history={history} page={page} />
-        <BookPanel page={page} changes={changes} />
-        <CurvePanel name={name} variants={variants} staged={staged} />
-      </div>
+      {market === 'steam' ? (
+        <div className="items-grid" data-venue="steam">
+          <HistoryPanel history={history} page={page} />
+          <BookPanel page={page} changes={changes} />
+          <CurvePanel name={name} variants={variants} venue="steam" staged={staged} />
+        </div>
+      ) : (
+        <div className="items-grid" data-venue="csfloat">
+          <CsfloatHistoryPanel sales={csfloatSales} reach={csfloat} onSettings={openSettings} />
+          <CsfloatBookPanel book={csfloatBook} reach={csfloat} onSettings={openSettings} />
+          <CurvePanel name={name} variants={variants} venue="csfloat" staged={staged} />
+        </div>
+      )}
 
       {variants?.collection ? (
         <CollectionSkins
@@ -298,6 +338,49 @@ function ItemDetail({ name, accountIds, onOpen, staged }: {
           onOpen={(skin) => { void marketNameOf(skin.name, accountIds).then(onOpen); }}
         />
       ) : null}
+    </div>
+  );
+}
+
+/**
+ * Which market the page shows, by its icon and name. CSFloat is a tab once an account in view has a
+ * key; until then its tab is the way to one: it opens CSFloat's page in Settings for the first
+ * account in view, and says so. While the accounts' keys are still being read, it waits.
+ */
+function MarketSwitch({ value, onChange, csfloat, onAddKey }: {
+  value: Market; onChange: (market: Market) => void; csfloat: CsfloatReach; onAddKey: (accountId: string) => void;
+}): React.JSX.Element {
+  return (
+    <div className="segmented items-market" role="tablist" aria-label="Market" data-testid="item-market" data-value={value}>
+      <button
+        type="button" role="tab" className="segmented-item" data-venue="steam" data-testid="item-market-steam"
+        aria-selected={value === 'steam'} data-selected={value === 'steam'} title="Steam Community Market"
+        onClick={() => onChange('steam')}
+      >
+        <VenueMark venue="steam" size={16} decorative /><span>Steam</span>
+      </button>
+      {csfloat.state === 'ready' ? (
+        <button
+          type="button" role="tab" className="segmented-item" data-venue="csfloat" data-testid="item-market-csfloat"
+          aria-selected={value === 'csfloat'} data-selected={value === 'csfloat'} title={`CSFloat, read with ${csfloat.accountName}'s CSFloat key`}
+          onClick={() => onChange('csfloat')}
+        >
+          <VenueMark venue="csfloat" size={16} decorative /><span>CSFloat</span>
+        </button>
+      ) : (
+        <button
+          type="button" className="segmented-item items-market-add" data-venue="csfloat" data-testid="item-market-add-csfloat"
+          disabled={csfloat.state === 'unknown'}
+          aria-label={csfloat.state === 'add' ? `Add a CSFloat API key for ${csfloat.accountName} to see CSFloat's market` : 'Checking for a CSFloat key'}
+          title={csfloat.state === 'add'
+            ? `CSFloat's market is read with your own CSFloat API key. Add one for ${csfloat.accountName} in Settings.`
+            : 'Checking whether an account in view has a CSFloat key'}
+          onClick={() => { if (csfloat.state === 'add') onAddKey(csfloat.accountId); }}
+        >
+          <VenueMark venue="csfloat" size={16} decorative /><span>CSFloat</span>
+          <span className="items-market-key"><Icon name="plus" size={12} />API key</span>
+        </button>
+      )}
     </div>
   );
 }

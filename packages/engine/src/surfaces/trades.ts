@@ -1,16 +1,18 @@
-import { steamId64FromAccountId, type AccountId, type ExecutedTrade, type TradeLine, type TradeOffer } from '@cslytics/ports';
+import { steamId64FromAccountId, type AccountId, type ExecutedTrade, type MutationOutcome, type TradeLine, type TradeOffer } from '@cslytics/ports';
 import type { EngineContext } from '../kernel/context.js';
 import { executeMutation } from '../kernel/context.js';
-import type { ActionRow } from '../db/database.js';
-import { TransferStore } from '../db/transfers.js';
+import type { ActionRow, EngineDatabase } from '../db/database.js';
+import { ACCOUNT_TRANSFER, TransferStore } from '../db/transfers.js';
+import { OPEN_STEP_STATES_SQL, WorkStore, isSettled as isSettledStep } from '../db/work.js';
 import { AssetEvidenceStore } from '../db/asset-evidence.js';
 import { HoldingsStore } from '../db/holdings.js';
 import type { TradeInventoryItem, SendOfferRequest, TradeHistoryPage } from '@cslytics/ports';
-import { errorMessage } from '../kernel/support.js';
+import { errorMessage, required } from '../kernel/support.js';
+import { settleNotApplied } from '../kernel/not-applied.js';
 import { COMMITTING_STATUSES, offerStatus, reversesDelivery, settlesDelivery, tradeStatus } from '../policy/trade-status.js';
-import { TradeStore, type TradeHistoryCoverage } from '../db/trades.js';
+import { OFFER_RESPONSE_ACTIONS, OFFER_RESPONSE_COMMANDS, TradeStore, type OfferResponse, type TradeHistoryCoverage, type TradeLineRow, type TradeOfferRow } from '../db/trades.js';
 import { LedgerStore } from '../db/ledger.js';
-import { FRESHNESS } from '../kernel/evidence.js';
+import { FRESHNESS, attemptReturned, postAttempt, type ProofNeed } from '../kernel/evidence.js';
 
 export const TRADE_OFFERS_SURFACE = 'steam-trade-offers';
 export const TRADE_HISTORY_SURFACE = 'steam-trade-history';
@@ -36,6 +38,11 @@ export const UNSETTLED_REREAD_EVERY_MS = FRESHNESS['steam-trade-history'].maxAge
 
 /** Bounds one offers walk. A pathological account cannot make a single walk unbounded. */
 export const MAX_OFFER_PAGES = 100;
+/**
+ * The newest complete walk of a surface, as the trade list asks it (`read/queries/trades.ts`, its `walk`): an offer that
+ * walk did not show reads as ended. Asked once a walk of the offers.
+ */
+const NEWEST_COMPLETE_OFFERS_SQL = 'SELECT MAX(id) AS id FROM observation WHERE account_id=? AND surface=? AND complete=1 AND error IS NULL';
 export const HISTORY_PAGE_SIZE = 50;
 
 /**
@@ -74,6 +81,17 @@ export type TradeSyncResult = {
 export type HistoryWalkOptions = { yield?: () => boolean };
 
 type HistoryCursor = { afterTimeSeconds: number; afterTradeId: string };
+
+export { OFFER_RESPONSE_ACTIONS, OFFER_RESPONSE_COMMANDS, type OfferResponse };
+type OfferResponseParams = { offerId: string; partnerSteamId64: string; response: OfferResponse };
+/** What one walk of the offers says about an answer: it landed, the offer ended otherwise, it proved not to have landed, or nothing yet. */
+export type ResponseVerdict =
+  | { kind: 'done' }
+  | { kind: 'failed'; reason: string }
+  | { kind: 'not-applied'; what: string }
+  | { kind: 'wait'; reason: string | null };
+/** An accept that gives items waits for the person's confirmation, which this app never makes (rule 2). */
+export const CONFIRM_ON_PHONE = 'Waiting for you to confirm the trade in the Steam mobile app';
 
 /**
  * Trade observation: the offer book and the executed-trade log.
@@ -178,6 +196,133 @@ export class TradeService {
     return executeMutation(this.context, action, () => this.context.ports.trade.cancelOffer(action.account_id, params.offerId), validate);
   }
 
+  // --- a person's answer to an offer they received (requirements §3.7.2) --------
+
+  /**
+   * Admits a person's accept or decline of an offer they received: a command of one hop, named by
+   * the offer, as a buy-order cancel is named by its order. Refused, with the reason, unless the
+   * latest complete walk of the offers showed it active and received, no transfer between owned
+   * accounts drives it, and nothing is answering it already (TRD-RESP-02).
+   *
+   * The hop is `ACCEPT` or `CANCEL`, the two kinds a transfer's offer already has: a decline is the
+   * recipient's way of ending an offer, and the action's kind says which route Steam is asked by.
+   */
+  queueOfferResponse(accountId: AccountId, offerId: string, response: OfferResponse): ActionRow {
+    const { database } = this.context;
+    const work = new WorkStore(database);
+    return database.transaction(() => {
+      const offer = this.answerable(accountId, offerId);
+      const now = this.context.now();
+      // Named in the work panel by the first item that would arrive, or else the first that would go.
+      const named = database.raw().prepare(`SELECT market_hash_name AS hashName FROM trade_line WHERE account_id=? AND offer_id=? AND line_key LIKE 'offer:%'
+        AND market_hash_name IS NOT NULL ORDER BY side DESC, line_key LIMIT 1`).get(accountId, offerId) as { hashName: string } | undefined;
+      const hop = work.lone(OFFER_RESPONSE_COMMANDS[response], { accountId, kind: response === 'accept' ? 'ACCEPT' : 'CANCEL', targetId: offerId, offerId,
+        params: { offerId, response, hashName: named?.hashName ?? `Trade offer ${offerId}` }, now });
+      const action = database.enqueueAction({ accountId, stepId: hop.id, actionKind: OFFER_RESPONSE_ACTIONS[response], targetId: offerId,
+        resourceKey: `trade-offer:${offerId}`, params: { offerId, partnerSteamId64: offer.counterparty_steam_id64, response } satisfies OfferResponseParams, now });
+      work.attachAction(hop.id, action.id, now);
+      return action;
+    });
+  }
+
+  /**
+   * Sends an admitted answer, once. The offer is checked again just before the request: a walk
+   * between the press and the send may have shown it ended. An accept that gives items is answered
+   * with a confirmation Steam wants on the phone; the hop says so and waits for a person.
+   */
+  async executeOfferResponse(actionId: string): Promise<MutationOutcome> {
+    const { database } = this.context;
+    const action = required(database.action(actionId), `Unknown action ${actionId}`);
+    const params = database.actionParams(action) as OfferResponseParams;
+    const work = new WorkStore(database);
+    const outcome = await work.send(action.id, () => executeMutation(this.context, action, () => params.response === 'accept'
+      ? this.context.ports.trade.acceptOffer(action.account_id, params.offerId, params.partnerSteamId64)
+      : this.context.ports.trade.declineOffer(action.account_id, params.offerId), () => {
+      const offer = new TradeStore(database).tradeOffer(action.account_id, params.offerId);
+      if (!offer || offer.status !== 'ACTIVE') throw new Error(`Steam shows the offer ${offerEnding(offer?.status ?? 'UNKNOWN')}`);
+    }), () => this.context.now());
+    const hop = work.byAction(action.id);
+    if (hop && hop.state === 'AWAITING_OBSERVATION' && awaitsConfirmation(database, action)) work.setState(hop.id, 'AWAITING_OBSERVATION', this.context.now(), CONFIRM_ON_PHONE);
+    return outcome;
+  }
+
+  /**
+   * What an answer waiting for proof needs walked: the offers, begun after the request returned. An
+   * accept Steam answered with a phone confirmation waits on a person instead, whom no walk hurries.
+   */
+  needs(action: ActionRow): ProofNeed {
+    if (awaitsConfirmation(this.context.database, action)) return { kind: 'person', reason: CONFIRM_ON_PHONE };
+    return { kind: 'walks', walks: [{ ref: { surface: TRADE_OFFERS_SURFACE, scope: { kind: 'account' } }, startedAfter: attemptReturned(this.context.database, action) }] };
+  }
+
+  /**
+   * Settles the answers waiting for proof on the latest complete walk of the offers. Steam's reply
+   * to the request settles nothing (rule 1): only a walk begun after the request showing the offer
+   * accepted, or declined, does. The same walk showing it still open, begun after the request
+   * returned, proves the answer did not land, and it fails with that reason so the person can
+   * answer again; an accept waiting on the phone is not that, and keeps waiting. An offer the walk
+   * no longer lists proves nothing either way.
+   */
+  reconcileOfferResponses(accountId: AccountId): void {
+    const { database } = this.context;
+    const awaiting = database.awaitingActionsOfKinds(accountId, Object.values(OFFER_RESPONSE_ACTIONS));
+    if (!awaiting.length) return;
+    const walk = database.latestCompleteObservationForScope(accountId, 'account', null, TRADE_OFFERS_SURFACE);
+    if (!walk) return;
+    const work = new WorkStore(database), store = new TradeStore(database);
+    for (const action of awaiting) {
+      if (!postAttempt(database, action, walk, false)) continue;
+      const params = database.actionParams(action) as OfferResponseParams;
+      const offer = store.tradeOffer(accountId, params.offerId);
+      if (!offer || offer.last_seen_obs !== walk.id) continue;
+      const verdict = this.judgeResponse(params.response, offer, { awaitsConfirmation: awaitsConfirmation(database, action), provedAbsent: postAttempt(database, action, walk, true) });
+      const now = this.context.now();
+      if (verdict.kind === 'done') database.resolveAction(action, walk.id, true, now);
+      else if (verdict.kind === 'failed') database.setActionState(action.id, 'FAILED', now, verdict.reason);
+      else if (verdict.kind === 'not-applied') settleNotApplied(this.context, action, walk.id, verdict.what);
+      else {
+        const hop = work.byAction(action.id);
+        if (hop && !isSettledStep(hop) && hop.reason !== verdict.reason) work.setState(hop.id, hop.state, now, verdict.reason);
+        continue;
+      }
+      work.mirror(action.id, now);
+    }
+  }
+
+  /**
+   * What one walk says about one answer. Isolated so a saboteur can take Steam's reply for the
+   * outcome, or a phone confirmation for a request that never landed.
+   */
+  protected judgeResponse(response: OfferResponse, offer: TradeOfferRow, seen: { awaitsConfirmation: boolean; provedAbsent: boolean }): ResponseVerdict {
+    if (offer.status === 'ACTIVE') {
+      if (response === 'accept' && seen.awaitsConfirmation) return { kind: 'wait', reason: CONFIRM_ON_PHONE };
+      return seen.provedAbsent ? { kind: 'not-applied', what: 'Steam still shows the offer open' } : { kind: 'wait', reason: null };
+    }
+    if (response === 'accept' ? offer.status === 'ACCEPTED' || offer.status === 'ESCROW' : offer.status === 'DECLINED') return { kind: 'done' };
+    // A state this app cannot read yet is not an ending.
+    if (offer.status === 'UNKNOWN') return { kind: 'wait', reason: null };
+    return { kind: 'failed', reason: `Steam shows the offer ${offerEnding(offer.status)}` };
+  }
+
+  /** The received offer a person may answer, or the reason they may not, thrown. Isolated so a saboteur can answer any offer. */
+  protected answerable(accountId: string, offerId: string): TradeOfferRow {
+    const { database } = this.context;
+    const offer = new TradeStore(database).tradeOffer(accountId, offerId);
+    if (!offer) throw new Error('This offer has not been read from Steam');
+    if (offer.direction !== 'RECEIVED') throw new Error('Only an offer you received can be accepted or declined');
+    const walk = database.latestCompleteObservationForScope(accountId, 'account', null, TRADE_OFFERS_SURFACE);
+    if (!walk || offer.last_seen_obs !== walk.id) throw new Error('Steam no longer lists this offer; refresh the trades and try again');
+    if (offer.status !== 'ACTIVE') throw new Error(`Steam shows the offer ${offerEnding(offer.status)}; only an open offer can be answered`);
+    // The sender's send hop names the offer once Steam named it; while it is open, the transfer is the one that answers.
+    const sender = database.listAccounts().find((account) => account.steam_id64 === offer.counterparty_steam_id64);
+    const transfer = sender ? database.raw().prepare(`SELECT 1 FROM work_step s JOIN command c ON c.id=s.command_id
+      WHERE s.account_id=? AND s.offer_id=? AND s.kind='SEND' AND c.kind=? AND s.state NOT IN ('DONE','FAILED','STOPPED') LIMIT 1`).get(sender.id, offerId, ACCOUNT_TRANSFER) : undefined;
+    if (transfer) throw new Error('This offer is a transfer between your accounts, which the app accepts itself');
+    const open = database.raw().prepare(`SELECT 1 FROM work_step WHERE account_id=? AND offer_id=? AND state IN ${OPEN_STEP_STATES_SQL} LIMIT 1`).get(accountId, offerId);
+    if (open) throw new Error('This offer is already being answered');
+    return offer;
+  }
+
   syncOffers(accountId: AccountId): Promise<TradeSyncResult> {
     return this.walkOffers(accountId);
   }
@@ -253,6 +398,8 @@ export class TradeService {
     const complete = error === undefined;
     let recorded = 0;
     const observationId = database.transaction(() => {
+      // The newest complete walk before this one: the trade list reads an offer it did not show as ended.
+      const listedSince = (database.statement(NEWEST_COMPLETE_OFFERS_SQL).get(accountId, TRADE_OFFERS_SURFACE) as { id: number | null }).id;
       const obs = database.insertObservation({
         accountId,
         surface: TRADE_OFFERS_SURFACE,
@@ -266,7 +413,16 @@ export class TradeService {
       // Offer rows are point facts: one that was read is true whether or not later pages
       // failed. Only the *set* claim — "these are all the offers" — needs a complete walk, and
       // that claim lives on the observation row, not on the rows themselves.
-      for (const offer of offers) if (this.persistOffer(accountId, offer, obs)) recorded += 1;
+      this.offersListedSince = { observationId: obs, since: listedSince };
+      try {
+        for (const offer of offers) if (this.persistOffer(accountId, offer, obs)) recorded += 1;
+      } finally {
+        this.offersListedSince = undefined;
+      }
+      // An offer the previous complete walk showed and this one does not now reads as ended: a change to the trade
+      // list as real as a written row, though nothing is written for it.
+      const left = complete ? this.offersLeft(accountId, obs, listedSince) : 0;
+      if (left > 0) database.touch(accountId, 'trade_offer', left);
       if (complete) {
         database.advanceCheckpoint({
           accountId,
@@ -351,16 +507,23 @@ export class TradeService {
     return oldest.at ? Date.parse(oldest.at) - HISTORY_OVERLAP_MS : undefined;
   }
 
+  /**
+   * One offer a walk read: written, with its message and its lines, only when something about it changed (every walk
+   * rewrote every offer, historical ones included, and every line of each, measured 2026-11-20). An unchanged
+   * one names the walk (`last_seen_obs`), which the trade list's `listed`, a delivery's offer match and a confirmation's
+   * proof all read as "the latest walk showed it". Returns whether the read was the first at this state and time.
+   */
   protected persistOffer(accountId: string, offer: TradeOffer, observationId: number): boolean {
     const { database } = this.context;
+    const store = this.tradeStore();
     const status = offerStatus(offer.state);
-    const { changed } = new TradeStore(database).upsertTradeOffer({
+    const row = {
       account_id: accountId,
       offer_id: offer.offerId,
       trade_id: offer.tradeId ?? null,
       // Steam's API speaks the other party's account32; the record keeps a SteamID64 (D14).
       counterparty_steam_id64: steamId64FromAccountId(offer.counterpartyId) ?? offer.counterpartyId,
-      direction: offer.direction === 'sent' ? 'SENT' : 'RECEIVED',
+      direction: offer.direction === 'sent' ? 'SENT' as const : 'RECEIVED' as const,
       state_code: offer.state,
       status,
       confirmation_method: offer.confirmationMethod ?? null,
@@ -370,13 +533,58 @@ export class TradeService {
       created_at: offer.createdAt,
       updated_at: offer.updatedAt,
       observation_id: observationId
-    });
+    };
+    const lines = ([['GIVE', offer.give], ['RECEIVE', offer.receive]] as const)
+      .flatMap(([side, sideLines]) => sideLines.map((line) => this.lineRow(accountId, { side, line, offerId: offer.offerId, tradeId: null, observationId })));
+    const since = this.offersListedSince?.observationId === observationId ? this.offersListedSince.since : this.listedBefore(accountId, observationId);
+    if (this.offerUnchanged(store, row, offer.message ?? null, lines, since)) {
+      store.sawTradeOffer(accountId, offer.offerId, observationId);
+      // A receipt links whichever of its two holdings is recorded second; a line read again may be the second.
+      for (const line of lines) if (line.new_asset_id) this.linkReceipt(line.asset_id, line.new_asset_id, observationId);
+      return false;
+    }
+    const { changed } = store.upsertTradeOffer(row);
     database.raw().prepare('UPDATE trade_offer SET message=? WHERE account_id=? AND offer_id=?').run(offer.message ?? null,accountId,offer.offerId);
     database.raw().prepare("DELETE FROM trade_line WHERE account_id=? AND offer_id=? AND line_key LIKE 'offer:%'").run(accountId,offer.offerId);
-    for (const [side, lines] of [['GIVE', offer.give], ['RECEIVE', offer.receive]] as const) {
-      for (const line of lines) this.persistLine(accountId, { side, line, offerId: offer.offerId, tradeId: null, observationId });
-    }
+    for (const line of lines) this.writeLine(line);
     return changed;
+  }
+
+  /** The newest complete offers walk before this one, for an offer persisted outside a walk of the offers. */
+  private listedBefore(accountId: string, observationId: number): number | null {
+    return (this.context.database.statement(`${NEWEST_COMPLETE_OFFERS_SQL} AND id<?`).get(accountId, TRADE_OFFERS_SURFACE, observationId) as { id: number | null }).id;
+  }
+
+  /** The store the walks write offers and trades through. Isolated so a saboteur's store can forget a sighting. */
+  protected tradeStore(): TradeStore {
+    return new TradeStore(this.context.database);
+  }
+
+  /**
+   * How many offers a complete walk stopped showing that the trade list read as listed (`TradeStore.offersLeftTheWalk`).
+   * Isolated so a saboteur can count none.
+   */
+  protected offersLeft(accountId: string, observationId: number, listedSince: number | null): number {
+    return this.tradeStore().offersLeftTheWalk(accountId, observationId, listedSince);
+  }
+
+  /** The walk of the offers being written, and the newest complete walk before it (`walkOffers`). */
+  private offersListedSince: { observationId: number; since: number | null } | undefined;
+
+  /**
+   * Whether a read of an offer changes nothing the record holds of it (`TradeStore.offerUnchanged`). Isolated so a
+   * saboteur can write every offer of every walk.
+   */
+  protected offerUnchanged(store: TradeStore, row: Parameters<TradeStore['offerUnchanged']>[0], message: string | null, lines: readonly TradeLineRow[], listedSince: number | null): boolean {
+    return store.offerUnchanged(row, message, lines, listedSince);
+  }
+
+  /**
+   * Whether a read of an executed trade changes nothing the record holds of it (`TradeStore.executedTradeUnchanged`).
+   * Isolated beside `offerUnchanged`.
+   */
+  protected executedTradeUnchanged(store: TradeStore, row: Parameters<TradeStore['executedTradeUnchanged']>[0], lines: readonly TradeLineRow[]): boolean {
+    return store.executedTradeUnchanged(row, lines);
   }
 
   // --- executed history ----------------------------------------------------
@@ -578,9 +786,10 @@ export class TradeService {
    */
   protected persistTrade(accountId: string, trade: ExecutedTrade, observationId: number): boolean {
     const { database } = this.context;
+    const store = this.tradeStore();
     const status = tradeStatus(trade.status);
     const offerId = this.offerIdFor(accountId, trade.tradeId);
-    const { changed } = new TradeStore(database).upsertExecutedTrade({
+    const row = {
       account_id: accountId,
       trade_id: trade.tradeId,
       offer_id: offerId,
@@ -592,17 +801,29 @@ export class TradeService {
       settled_at: trade.settledAt ?? null,
       reverses_trade_id: trade.rollbackOf ?? null,
       observation_id: observationId
-    });
+    };
+    const sides = [['GIVE', trade.given], ['RECEIVE', trade.received]] as const;
+    const lines = sides.flatMap(([side, sideLines]) => sideLines.map((line) => this.lineRow(accountId, { side, line, offerId, tradeId: trade.tradeId, observationId })));
+    // A trade read again as the record states it (every walk re-reads those still in their reversal period) names the
+    // walk and writes nothing else. Its receipts and its ledger postings are asked again below, as on every read: both
+    // are no-ops once made, and a posting deferred while a transfer was open is made on the first read after it closed.
+    const unchanged = this.executedTradeUnchanged(store, row, lines);
+    let changed = false;
+    if (unchanged) {
+      store.sawExecutedTrade(accountId, trade.tradeId, observationId);
+      for (const line of lines) if (line.new_asset_id) this.linkReceipt(line.asset_id, line.new_asset_id, observationId);
+    } else {
+      changed = store.upsertExecutedTrade(row).changed;
+      for (const line of lines) this.writeLine(line);
+    }
     // The first read of a reversal is the fact a person is told of (delivery retries plan D11): once per
     // trade, however many walks read the 12 again. The return trade posts the items' way back itself.
+    // The event is stamped when it was read; `reversedAt` is when Steam reversed it, the 12's `time_mod`
+    // (the return's `time_init` is the same instant, capture 2026-10-27), so a reader can tell a reversal
+    // the backfill only now reached from one that just happened.
     if (changed && status === 'REVERSED') {
       database.addEventOnce(accountId, 'trade-reversed', { tradeId: trade.tradeId, offerId, counterpartySteamId64: trade.counterpartySteamId64,
-        assetIds: trade.given.map((line) => line.assetId) }, this.context.now());
-    }
-
-    const sides = [['GIVE', trade.given], ['RECEIVE', trade.received]] as const;
-    for (const [side, lines] of sides) {
-      for (const line of lines) this.persistLine(accountId, { side, line, offerId, tradeId: trade.tradeId, observationId });
+        assetIds: trade.given.map((line) => line.assetId), reversedAt: trade.updatedAt ?? trade.initiatedAt }, this.context.now());
     }
 
     if (settlesDelivery(status)) {
@@ -668,9 +889,22 @@ export class TradeService {
   protected persistLine(accountId: string, input: {
     side: 'GIVE' | 'RECEIVE'; line: TradeLine; offerId: string | null; tradeId: string | null; observationId: number;
   }): void {
+    this.writeLine(this.lineRow(accountId, input));
+  }
+
+  /** A line as the record keeps it, and the receipt it names. */
+  private writeLine(row: TradeLineRow): void {
+    new TradeStore(this.context.database).upsertTradeLine(row);
+    if (row.new_asset_id) this.linkReceipt(row.asset_id, row.new_asset_id, row.observation_id);
+  }
+
+  /** One line as a write would leave it: what the read said, and the holdings its asset id may name. */
+  private lineRow(accountId: string, input: {
+    side: 'GIVE' | 'RECEIVE'; line: TradeLine; offerId: string | null; tradeId: string | null; observationId: number;
+  }): TradeLineRow {
     const { line } = input;
     const candidates = this.candidatesFor(accountId, line);
-    new TradeStore(this.context.database).upsertTradeLine({
+    return {
       account_id: accountId,
       line_key: lineKey(input.tradeId, input.offerId, input.side, line),
       trade_id: input.tradeId,
@@ -695,8 +929,7 @@ export class TradeService {
       local_id: candidates.length === 1 ? candidates[0]! : null,
       candidates_json: JSON.stringify(candidates),
       observation_id: input.observationId
-    });
-    if (line.newAssetId) this.linkReceipt(line.assetId, line.newAssetId, input.observationId);
+    };
   }
 
   /**
@@ -746,6 +979,28 @@ export class TradeService {
     }
     return map;
   }
+}
+
+/** Whether Steam answered the action's latest request by asking for a confirmation, which only a person gives. */
+function awaitsConfirmation(database: EngineDatabase, action: ActionRow): boolean {
+  try {
+    const raw = JSON.parse(database.latestAttempt(action.id)?.response_ref ?? 'null') as Record<string, unknown> | null;
+    return raw !== null && typeof raw === 'object'
+      && (raw['needs_mobile_confirmation'] === true || raw['needs_mobile_app_confirmation'] === true || raw['needs_email_confirmation'] === true);
+  } catch {
+    return false;
+  }
+}
+
+/** How an offer that is not open reads in a reason: "Steam shows the offer …". */
+const OFFER_ENDINGS: Readonly<Record<string, string>> = {
+  ACCEPTED: 'accepted', ESCROW: 'accepted, with the items on hold', DECLINED: 'declined', CANCELLED: 'cancelled by the other party',
+  EXPIRED: 'expired', INVALID_ITEMS: 'ended because an item in it is no longer available', COUNTERED: 'countered',
+  CANCELLED_BY_SECOND_FACTOR: 'cancelled because its confirmation was declined or timed out', INVALID: 'invalid',
+  PENDING_CONFIRMATION: 'waiting for the other party to confirm it', UNKNOWN: 'in a state this app does not recognise', ACTIVE: 'open'
+};
+function offerEnding(status: string): string {
+  return OFFER_ENDINGS[status] ?? status.toLowerCase().replaceAll('_', ' ');
 }
 
 /** `(trade, side, asset)` — stable across replays and independent of page position. */

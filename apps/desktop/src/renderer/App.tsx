@@ -17,6 +17,7 @@ import { refreshCurrency } from './lib/currency.js';
 import { PortfolioPage } from './features/portfolio/PortfolioPage.jsx';
 import { ItemsView } from './features/items/ItemsView.jsx';
 import type { FilterChip } from './components/filter-grammar.js';
+import type { CsfloatReach } from './features/items/CsfloatPanels.js';
 import { SignInPrompt } from './features/onboarding/SignInPrompt.js';
 import { CslyticsIndicator } from './components/CslyticsIndicator.js';
 import { Walled } from './components/SignInLock.js';
@@ -49,6 +50,7 @@ import { RECORD_TABS, SECTION_IDS, type RecordTab, type Section } from './lib/se
 import { checkExtensions, extensionSection, extensions, type ExtensionSection } from './lib/extensions.js';
 import { setUpByAccount, type VenueId } from './lib/marketplaces.js';
 import { TradesView } from './features/trades/TradesView.js';
+import { useTradesWaiting } from './features/trades/use-trades-waiting.js';
 import { HostPageView } from './features/host/HostPageView.js';
 import { formatClock, useTimeZone } from './lib/time.js';
 
@@ -587,6 +589,16 @@ export function App(): React.JSX.Element {
     window.location.reload();
   }, [reloadAccounts]);
 
+  /**
+   * What waits on the person, by section, in the same scope the section's page shows: the offers they
+   * received and can accept or decline (TRD-14). It is the accent's filled circle, not a count's quiet
+   * pill, and it stays on the icon when the sidebar is collapsed.
+   */
+  const tradesWaiting = useTradesWaiting(scope ? [scope] : accountIds);
+  const waiting: Partial<Record<Section, { count: number; says: string }>> = {
+    trades: { count: tradesWaiting, says: `${plural(tradesWaiting, 'offer')} to accept or decline` }
+  };
+
   const totals = useMemo(() => {
     const scoped = scope === null ? holdings : holdings.filter((row) => row.accountId === scope);
     const sum = (pick: (row: AccountHoldings) => number): number => scoped.reduce((total, row) => total + pick(row), 0);
@@ -605,7 +617,7 @@ export function App(): React.JSX.Element {
     'buy-orders': totals.buyOrders,
     // No count: four books have no one number between them.
     records: 0,
-    // No count yet: the Trades page carries its own, per list.
+    // No count: the Trades page carries its own, per list. What waits on the person is `waiting`.
     trades: 0,
     // No count: the page is a search over the catalogue, not a list of anything held.
     items: 0,
@@ -658,6 +670,9 @@ export function App(): React.JSX.Element {
   const navItem = (entry: SectionEntry): React.JSX.Element => {
     const feature = WALLED_SECTIONS[entry.id];
     const locked = feature !== undefined && cslytics !== null && lockReason(cslytics, feature) !== null;
+    const owed = waiting[entry.id];
+    const owing = owed && owed.count > 0 ? owed : null;
+    const said = [entry.label, owing?.says, counts[entry.id] ? counts[entry.id].toLocaleString() : null].filter(Boolean).join(' · ');
     return (
     <button
       key={entry.id}
@@ -666,12 +681,14 @@ export function App(): React.JSX.Element {
       data-selected={section === entry.id}
       aria-current={section === entry.id ? 'page' : undefined}
       aria-label={entry.label}
-      title={counts[entry.id] ? `${entry.label} · ${counts[entry.id].toLocaleString()}. ${entry.blurb}` : `${entry.label}. ${entry.blurb}`}
+      aria-description={owing?.says}
+      title={`${said}. ${entry.blurb}`}
       onClick={() => pick(entry)}
     >
       <Icon name={entry.icon} size={16} />
       <span className="nav-text">{entry.label}</span>
       {locked ? <span className="nav-lock" data-testid={`nav-lock-${entry.id}`}><Icon name="lock" size={11} /></span> : null}
+      {owing ? <span className="nav-waiting num" data-testid={`nav-waiting-${entry.id}`}>{owing.count > 99 ? '99+' : owing.count}</span> : null}
       {counts[entry.id] ? <span className="nav-count num">{counts[entry.id].toLocaleString()}</span> : null}
     </button>
     );
@@ -743,6 +760,22 @@ export function App(): React.JSX.Element {
 
   /** A venue's plus on Listings or Buy orders: that venue's page in Settings, for that account. */
   const addVenue = (accountId: string, venue: VenueId): void => navigate({ section: 'settings', settings: venue, accountId });
+
+  /**
+   * Whose CSFloat key the Items page reads CSFloat's market with: the first account in view whose key
+   * CSFloat accepted at its last check, else the first with a key saved, so the page can say what is
+   * wrong with it. With none, the first account in view is the one to add a key for, once every
+   * account's status is known: an unknown is not "no key".
+   */
+  const itemScope = scope ? scope : accountIds.join('\0');
+  const csfloatReach = useMemo<CsfloatReach>(() => {
+    const ids = itemScope === '' ? [] : itemScope.split('\0');
+    const nameOf = (id: string): string => accountNames.find((entry) => entry.id === id)?.name ?? id;
+    const reader = ids.find((id) => venues[id]?.status === 'CONNECTED') ?? ids.find((id) => marketplaces[id]?.has('csfloat'));
+    if (reader !== undefined) return { state: 'ready', accountId: reader, accountName: nameOf(reader) };
+    if (ids.length > 0 && ids.every((id) => marketplaces[id] !== undefined)) return { state: 'add', accountId: ids[0]!, accountName: nameOf(ids[0]!) };
+    return { state: 'unknown' };
+  }, [itemScope, venues, marketplaces, accountNames]);
 
   /** The one way in from an empty page. A host's accounts are added on the host, so it offers none. */
   const addAccount = remote ? undefined : <Button variant="primary" icon="plus" onClick={() => setSigningIn({ kind: 'new' })}>Add a Steam account</Button>;
@@ -1058,6 +1091,8 @@ export function App(): React.JSX.Element {
                   onBrowse={(chips) => setItemView({ name: null, from: null, chips })}
                   back={backFromItems}
                   staged={stagedForCurve}
+                  csfloat={csfloatReach}
+                  onAddVenue={addVenue}
                 />
               </Walled>
             ) : null}

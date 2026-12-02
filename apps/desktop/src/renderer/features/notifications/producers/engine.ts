@@ -15,13 +15,30 @@ export const NOTIFICATION_OF_FACT: Readonly<Record<string, 'trade.reversed' | 'm
 /** The walks that write a fact the bell carries: a reversal from the trade history, a fill from the market history. */
 const FACT_SURFACES = ['steam-trade-history', 'steam-market-history'];
 
+/** How long ago Steam may have reversed a trade for the bell still to raise it. */
+export const REVERSAL_NEWS_MS = 14 * 86_400_000;
+
+/**
+ * Whether a fact is news now. A reversal is written the first time a walk reads it, and the backfill
+ * of a long history reads reversals from years ago for the first time: those are history, so a
+ * reversal Steam made more than `REVERSAL_NEWS_MS` ago is passed over, though the Trades page still
+ * shows it. Judged by `reversedAt`, when Steam reversed it; a fact written before the engine named
+ * that instant is judged by when it was read.
+ */
+export function isNews(row: Pick<FactRow, 'kind' | 'at' | 'payload'>, nowMs: number): boolean {
+  if (row.kind !== 'trade-reversed') return true;
+  const reversedAt = Date.parse(typeof row.payload.reversedAt === 'string' ? row.payload.reversedAt : row.at);
+  return Number.isNaN(reversedAt) || nowMs - reversedAt <= REVERSAL_NEWS_MS;
+}
+
 /**
  * Facts the engine observed and wrote as `event` rows (notifications plan §7.2): a sale Steam
  * reversed, a buy order filled. The record keeps the fact; this desktop keeps what it told you, as a
  * watermark per account in `notifications-state.json`, so a fact is raised once per profile and never
  * again after a relaunch. A profile never looked at treats what the record already holds as history
- * rather than news: its watermark moves past every fact and none is raised. Read on mount and
- * whenever a walk that writes such a fact lands; one read at a time, in order.
+ * rather than news: its watermark moves past every fact and none is raised. A fact that is not news
+ * (`isNews`) is passed over and the watermark moves past it all the same. Read on mount and whenever
+ * a walk that writes such a fact lands; one read at a time, in order.
  */
 export function useEngineFactsProducer({ raise }: Pick<NotificationApi, 'raise'>): void {
   useEffect(() => {
@@ -44,7 +61,7 @@ export function useEngineFactsProducer({ raise }: Pick<NotificationApi, 'raise'>
             if (news) {
               for (const row of page.rows) {
                 const kind = NOTIFICATION_OF_FACT[row.kind];
-                if (kind) raise(kind, { accountId: account.id });
+                if (kind && isNews(row, Date.now())) raise(kind, { accountId: account.id });
               }
             }
             if (page.cursor !== after || !news) {

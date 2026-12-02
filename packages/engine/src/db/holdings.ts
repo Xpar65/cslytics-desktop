@@ -2,7 +2,14 @@ import { randomUUID } from 'node:crypto';
 import type { RawEconItem } from '@cslytics/ports';
 import type { CommodityStackRow, EngineDatabase, ItemAccessoryRow, ItemLineageRow, ItemRow } from './database.js';
 import { groupKey, isIndividualItem, kitToken, stableItemKey, tradeProtectedUntil } from '../kernel/identity.js';
-import { accessorySlots, encodeAttributes } from '../kernel/attributes.js';
+import { accessorySlots, encodeAttributes, type AccessorySlot } from '../kernel/attributes.js';
+
+/**
+ * A unit's applied slots as the record holds them, in the order a comparison reads them: one lookup
+ * a unit a walk shows, on the table's own key. Registered in `tests/unit/query-plans.registry.ts`.
+ */
+const ACCESSORY_SLOTS_SQL = `SELECT kind, slot, kit_id AS kitId, wear, scale, rotation, pattern, highlight FROM item_accessory
+  WHERE account_id=? AND local_id=? ORDER BY kind, slot`;
 
 /**
  * The holdings write path (holdings plan D1–D6): one `item` row per unit the Game Coordinator
@@ -34,11 +41,16 @@ export class HoldingsStore {
       // later generation. The walk still saw it, and a complete walk sweeps only what it did not
       // see (rule 5). On the storage lane of 2026-10-15 a read that had just seen a resident
       // swept it, because the resident's `added` event landed between the read's start and its
-      // write and the read then left the row untouched, sighting included.
+      // write and the read then left the row untouched, sighting included. A sighting changes
+      // nothing a paged read shows, so it moves no revision.
       if (observation.surface !== 'gc-event') {
         sqlite.prepare('UPDATE item SET last_seen_obs=? WHERE account_id=? AND local_id=?').run(observationId, accountId, localId);
-        this.db.touch(accountId, 'item');
+        this.db.saw(accountId, 'item');
       }
+      return localId;
+    }
+    if (existing && this.unitUnchanged(existing, item, location, casketId, keyOf)) {
+      this.sawUnit(accountId, localId, observationId, observation.generation);
       return localId;
     }
     const individual = isIndividualItem(item);
@@ -99,6 +111,41 @@ export class HoldingsStore {
     this.replaceAccessories(accountId, localId, item, observationId);
     this.db.touch(accountId, 'item');
     return localId;
+  }
+
+  /**
+   * Whether `upsertUnit` would write nothing new for this sighting of a held unit: every column its
+   * upsert rewrites already holds what the walk read, and its accessories are the slots the item
+   * carries. Never the walk's own marks (`last_seen_obs`, `location_obs`, `location_generation`),
+   * which `sawUnit` moves. Public so a saboteur's store can judge every unit changed.
+   */
+  unitUnchanged(existing: ItemRow, item: RawEconItem, location: ItemRow['location'], casketId: string | null, keyOf: (item: RawEconItem) => string = groupKey): boolean {
+    if (existing.end_reason !== null || existing.location !== location || existing.casket_id !== (location === 'CASKET' ? casketId : null)
+      || existing.kit !== kitToken(item) || existing.group_key !== keyOf(item) || existing.quantity !== (item.quantity ?? 1)
+      || existing.attributes_json !== JSON.stringify(encodeAttributes(item))
+      || existing.tradable_after !== (item.tradableAfter ?? null) || existing.trade_protected_until !== tradeProtectedUntil(item)) return false;
+    const stored = this.db.statement(ACCESSORY_SLOTS_SQL).all(existing.account_id, existing.local_id) as AccessorySlot[];
+    // The order `ACCESSORY_SLOTS_SQL` reads them in: kind, then slot.
+    const read = [...accessorySlots(item)].sort((left, right) => (left.kind === right.kind ? left.slot - right.slot : left.kind < right.kind ? -1 : 1));
+    return stored.length === read.length && stored.every((row, index) => {
+      const slot = read[index]!;
+      return row.kind === slot.kind && row.slot === slot.slot && row.kitId === slot.kitId && row.wear === slot.wear && row.scale === slot.scale
+        && row.rotation === slot.rotation && row.pattern === slot.pattern && row.highlight === slot.highlight;
+    });
+  }
+
+  /**
+   * A walk saw a unit as the record states it: the unit names the walk that last showed it and the
+   * one that last proved its place, and nothing else is written. Every reader of "seen by this walk"
+   * reads these two marks: the sweep (`sweepUnseen`, `last_seen_obs<>?`), a transfer's arrival
+   * (`orchestrate/transfer.ts`, `last_seen_obs` against the destination's walk), the in-game store's
+   * proof (`db/in-game-store.ts`) and every location proof (`kernel/evidence.ts` `locationEvidence`,
+   * which reads `location_obs`). No revision: no paged read shows either mark.
+   */
+  protected sawUnit(accountId: string, localId: string, observationId: number, generation: number | null): void {
+    this.db.statement('UPDATE item SET last_seen_obs=?, location_obs=?, location_generation=COALESCE(?, location_generation) WHERE account_id=? AND local_id=?')
+      .run(observationId, observationId, generation, accountId, localId);
+    this.db.saw(accountId, 'item');
   }
 
   /**
@@ -276,10 +323,14 @@ export class HoldingsStore {
    * market, or refused for good — and only then may the group hand it out again.
    */
   releaseSettledListingReservations(accountId: string): void {
-    this.db.raw().prepare(`UPDATE item SET reserved_command=NULL WHERE account_id=? AND reserved_command IS NOT NULL AND EXISTS (
+    const released = this.db.raw().prepare(`UPDATE item SET reserved_command=NULL WHERE account_id=? AND reserved_command IS NOT NULL AND EXISTS (
       SELECT 1 FROM action a JOIN work_step s ON s.action_id=a.id
       WHERE a.account_id=item.account_id AND a.kind='CREATE_SELL_LISTING' AND a.target_id=item.local_id
         AND a.state IN ('DONE','FAILED') AND s.command_id=item.reserved_command)`).run(accountId);
-    this.db.touch(accountId, 'item');
+    // Every settle of the market asks this, and almost every time nothing is released. It used to count a write
+    // regardless, which made every settle after every market walk stale every inventory cursor of the account. A
+    // release that released nothing changed nothing; one that released a unit is counted, though no paged read shows
+    // `reserved_command`, because the table is the inventory's.
+    if (Number(released.changes) > 0) this.db.touch(accountId, 'item', Number(released.changes));
   }
 }

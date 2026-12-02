@@ -124,6 +124,7 @@ const ZERO_COUNTS: AccountHoldings['counts'] = {
   listingsAwaitingConfirmation: 0,
   buyOrdersActive: 0,
   csfloatBuyOrdersActive: 0,
+  csfloatListingsActive: 0,
   storageUnits: 0,
   storedItems: 0
 };
@@ -139,7 +140,7 @@ export function aggregate(rows: readonly AccountHoldings[]): PortfolioTotals {
   let market: SurfaceEvidence | null = null;
   for (const row of rows) {
     for (const key of Object.keys(counts) as Array<keyof AccountHoldings['counts']>) {
-      counts[key] += row.counts[key];
+      counts[key] = (counts[key] ?? 0) + (row.counts[key] ?? 0);
     }
     inventory = inventory === null ? row.inventory : worse(inventory, row.inventory);
     market = market === null ? row.market : worse(market, row.market);

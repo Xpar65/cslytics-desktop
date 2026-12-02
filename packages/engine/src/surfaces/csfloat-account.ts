@@ -142,6 +142,17 @@ export class CsfloatAccountService {
   }
 
   /**
+   * The vault reference of the key in use for an account, or null when none is: no key saved, or a
+   * connection the person disconnected. What a read made outside the record asks for (the Items
+   * page's CSFloat market, through the runtime), by the rule every walk here keeps; the key itself
+   * never leaves the vault, and whatever the read answers is recorded nowhere.
+   */
+  credentialInUse(accountId: AccountId): string | null {
+    const connection = this.store.connection(accountId, CSFLOAT_VENUE);
+    return !connection?.credential_ref || connection.status === 'DISCONNECTED' ? null : connection.credential_ref;
+  }
+
+  /**
    * Re-reads `/me` for one connected account.
    *
    * The generation is read before the call and checked after it. If the connection was replaced,
@@ -161,12 +172,14 @@ export class CsfloatAccountService {
     const after = this.store.connection(accountId, CSFLOAT_VENUE);
     const current = after?.generation === before.generation;
     if (result.kind === 'ok') {
-      this.context.database.insertObservation({
+      // One observation a read, begun when the read began: the status it publishes names it. `publish` used to record
+      // a second one, begun after the read had returned, which the status row and the broker then took as the walk.
+      const observationId = this.context.database.insertObservation({
         accountId, surface: CSFLOAT_STATUS_SURFACE, generation: before.generation, startedAt,
         finishedAt: this.context.now(), complete: true, pagesWalked: 1
       });
       if (current) {
-        this.publish(accountId, result, before.generation, false);
+        this.publish(accountId, result, before.generation, false, observationId);
         // Beside `/me`, the way the profile page reads it. Its outcome cannot touch the connection.
         await this.refreshStanding(accountId);
       }
@@ -295,8 +308,9 @@ export class CsfloatAccountService {
     return result.kind === 'rejected' ? { kind: 'rejected', reason } : { kind: 'unavailable', reason };
   }
 
-  private publish(accountId: AccountId, result: CsfloatMeResult & { kind: 'ok' }, generation: number, connecting: boolean): void {
-    const observationId = this.context.database.insertObservation({
+  /** The status a read of `/me` stated, under that read's observation, or one of its own for the read a connect made. */
+  private publish(accountId: AccountId, result: CsfloatMeResult & { kind: 'ok' }, generation: number, connecting: boolean, observed?: number): void {
+    const observationId = observed ?? this.context.database.insertObservation({
       accountId, surface: CSFLOAT_STATUS_SURFACE, generation, startedAt: this.context.now(),
       finishedAt: this.context.now(), complete: true, pagesWalked: 1
     });

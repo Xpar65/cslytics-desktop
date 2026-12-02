@@ -187,8 +187,10 @@ export const COMMAND_KIND: Readonly<Record<string, { label: string; icon: IconNa
  * "Sent, waiting for Steam to show it" is the whole point of this table. A mutation receipt is
  * evidence about an attempt, never proof that the requested state exists, and the one place a
  * user could be told otherwise is a progress label that says "Done" the moment a call returned.
- * `Completed` appears only for a member whose action reached `DONE`, which means an observation
- * proved it. The word is not "Done": that would read as the call having returned.
+ * `Completed` appears for a member whose action reached `DONE`, which means an observation proved
+ * it, and for a CSFloat sale a complete offers walk showed the buyer accepted: everything this app
+ * does is done, and what is left is Steam's reversal period and CSFloat's verification
+ * (`HANDED_OVER_STATES`). The word is not "Done": that would read as the call having returned.
  */
 export const WORK_STATE: Readonly<Record<string, StateLabel>> = {
   // The window's own states for a send the engine has not answered yet (`outbox.ts`). Pressed
@@ -215,9 +217,10 @@ export const WORK_STATE: Readonly<Record<string, StateLabel>> = {
   ESCROW: { label: 'Accepted, held by Steam', tone: 'accent', icon: 'lock' },
   AWAITING_DELIVERY: { label: 'Accepted, waiting for both inventories', tone: 'accent', icon: 'eye' },
   // A CSFloat sale's offer, by what Steam shows of it: with the buyer, or accepted and waiting on
-  // CSFloat's own verification.
-  AWAITING_BUYER: { label: 'On Steam, waiting for the buyer', tone: 'accent', icon: 'send' },
-  AWAITING_VERIFICATION: { label: 'Accepted, waiting for CSFloat to verify', tone: 'accent', icon: 'eye' },
+  // CSFloat's own verification. Both are finished as far as this app goes (`HANDED_OVER_STATES`),
+  // so they read finished; an accepted one also says until when Steam can reverse it (`reversibleUntil`).
+  AWAITING_BUYER: { label: 'Sent to buyer', tone: 'positive', icon: 'check-circle' },
+  AWAITING_VERIFICATION: { label: 'Completed', tone: 'positive', icon: 'check-circle' },
   COMPLETE: { label: 'Completed', tone: 'positive', icon: 'check-circle' },
   DONE: { label: 'Completed', tone: 'positive', icon: 'check-circle' },
   REJECTED: { label: 'Refused', tone: 'negative', icon: 'ban' },
@@ -294,7 +297,38 @@ export function inventoryWaitPhrase(
 /** How a command's members stand, counted in items, and the one reason its failures share when they share one. */
 export type CommandTally = { total: number; confirmed: number; open: number; failed: number; stopped: number; sold: number; sharedReason: string | null };
 
-const CONFIRMED_STATES: ReadonlySet<string> = new Set(['COMPLETE', 'DONE']);
+/**
+ * Member states in which everything this app does is done and only the other side is left: an
+ * offer a CSFloat buyer has to take, and a sale they took that CSFloat verifies once Steam's
+ * reversal period ends. A complete offers walk showed each, so they are observed, not assumed. The
+ * engine keeps the send hop open until CSFloat verifies, and an item in a live offer is still
+ * held, so these stay open work for a tile's busy state (`isOpenWork`); the panel, the indicator
+ * and a command's headline count them finished (`isInProgress`, `tallyCommand`).
+ *
+ * A transfer between owned accounts has no state here. The other side is an account this app
+ * accepts for, so a transfer is in progress until both inventories show the move.
+ */
+export const HANDED_OVER_STATES: ReadonlySet<string> = new Set(['AWAITING_BUYER', 'AWAITING_VERIFICATION']);
+
+const CONFIRMED_STATES: ReadonlySet<string> = new Set(['COMPLETE', 'DONE', ...HANDED_OVER_STATES]);
+
+/** Whether a member reads as finished: an observation proved it, or it is handed over. */
+export function isFinishedState(memberState: string): boolean {
+  return CONFIRMED_STATES.has(memberState);
+}
+
+/**
+ * Until when Steam can still reverse a finished member's trade: its settlement date while that is
+ * ahead, else `null`, which is also the answer for work that made no trade. Read against the
+ * window's clock at each render, so a reversal period that ends while the window is open stops
+ * being shown on the next poll.
+ */
+export function reversibleUntil(row: { memberState: string; settlesAt?: string | null | undefined }, now = Date.now()): string | null {
+  if (!isFinishedState(row.memberState) || !row.settlesAt) return null;
+  const at = Date.parse(row.settlesAt);
+  return Number.isFinite(at) && at > now ? row.settlesAt : null;
+}
+
 const FAILED_STATES: ReadonlySet<string> = new Set(['FAILED', 'REJECTED', 'REFUSED', 'BLOCKED']);
 
 export function tallyCommand(members: ReadonlyArray<{ memberState: string; quantity: number; reason: string | null }>): CommandTally {
@@ -392,7 +426,10 @@ export const DESTINATION: Readonly<Record<string, Destination>> = {
   CSFLOAT_BUY_ORDER_CANCEL: { icon: 'trash', verb: 'Cancelling', done: 'Cancelled', venue: 'csfloat', noun: 'buy order' },
   // A row of the listing workspace handed to a listing strategy a build offers, or let go by one
   // (`LISTING_STRATEGY_KIND`). The engine has no such command: only the window's outbox names it.
-  LISTING_STRATEGY: { icon: 'route', verb: 'Handing over', done: 'Handed over' }
+  LISTING_STRATEGY: { icon: 'route', verb: 'Handing over', done: 'Handed over' },
+  // A person's answer to an offer they received, named by the first item it would bring.
+  TRADE_OFFER_ACCEPT: { icon: 'check', verb: 'Accepting', done: 'Accepted', venue: 'steam', noun: 'trade offer' },
+  TRADE_OFFER_DECLINE: { icon: 'x', verb: 'Declining', done: 'Declined', venue: 'steam', noun: 'trade offer' }
 };
 
 /** The hop an item is on now, so a chained command reads as two steps rather than one jump. */
@@ -406,7 +443,8 @@ export const ACTION_DESTINATION: Readonly<Record<string, Destination>> = {
   // A lower price that was waiting for its confirmation being withdrawn: the listing keeps the price it has.
   DISCARD_SELL_LISTING_PRICE_CHANGE: { icon: 'undo', verb: 'Cancelling the price change', done: 'Cancelled the price change', venue: 'steam' },
   SEND_TRADE_OFFER: { icon: 'send', verb: 'Sending', done: 'Sent' },
-  ACCEPT_TRADE_OFFER: { icon: 'check', verb: 'Accepting', done: 'Accepted' },
+  ACCEPT_TRADE_OFFER: { icon: 'check', verb: 'Accepting', done: 'Accepted', venue: 'steam' },
+  DECLINE_TRADE_OFFER: { icon: 'x', verb: 'Declining', done: 'Declined', venue: 'steam' },
   // The hops of a transfer between owned accounts, by the kind of the action that carries each.
   'trade.send': { icon: 'send', verb: 'Sending', done: 'Sent' },
   'trade.accept': { icon: 'check', verb: 'Accepting', done: 'Accepted' },

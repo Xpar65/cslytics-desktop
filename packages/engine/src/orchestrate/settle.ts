@@ -6,6 +6,7 @@ import type { BuyOrderService } from '../surfaces/buy-orders.js';
 import type { InGameStoreService } from '../surfaces/in-game-store.js';
 import type { MarketService } from '../surfaces/market.js';
 import type { StorageService } from '../surfaces/storage.js';
+import type { TradeService } from '../surfaces/trades.js';
 
 /** The reconcilers one settle runs. Every one is idempotent and reads evidence only. */
 export type SettleServices = {
@@ -13,6 +14,8 @@ export type SettleServices = {
   market: MarketService;
   buyOrders: BuyOrderService;
   inGameStore: InGameStoreService;
+  /** A person's answers to the offers they received; a transfer's own hops are its driver's (plan D7). */
+  trades: Pick<TradeService, 'reconcileOfferResponses'>;
   /** CSFloat selling and buying, late-bound: both orchestrators are built after the settler's inputs. */
   csfloat: { reconcileSelling(accountId: AccountId): void; reconcileBuying(accountId: AccountId): void };
   /** The engine's own confirmations, late-bound likewise; a profile without the port settles nothing there. */
@@ -31,6 +34,11 @@ export type Settling = {
    * account is held, because its holder settles it.
    */
   settled(accountId: AccountId): Promise<void>;
+  /**
+   * Whether a holder has the account now, so a settle owed now runs when its hold ends and `settled`
+   * answers before it. The broker asks it to know whether a walk's notice follows the walk's settle.
+   */
+  held(accountId: AccountId): boolean;
   /** Defers settling while `work` runs, then settles once if anything arrived meanwhile. */
   hold<T>(accountId: AccountId, work: () => Promise<T>): Promise<T>;
 };
@@ -114,6 +122,10 @@ export class SettleService implements Settling {
     });
   }
 
+  held(accountId: AccountId): boolean {
+    return this.holds.has(accountId);
+  }
+
   async hold<T>(accountId: AccountId, work: () => Promise<T>): Promise<T> {
     this.holds.set(accountId, (this.holds.get(accountId) ?? 0) + 1);
     try {
@@ -144,6 +156,7 @@ export class SettleService implements Settling {
       this.step(accountId, 'buy-orders', () => this.services.buyOrders.reconcile(accountId, market.id));
     }
     this.step(accountId, 'in-game-store', () => this.services.inGameStore.reconcile(accountId));
+    this.step(accountId, 'offer-responses', () => this.services.trades.reconcileOfferResponses(accountId));
     this.step(accountId, 'csfloat-selling', () => this.services.csfloat.reconcileSelling(accountId));
     this.step(accountId, 'csfloat-buying', () => this.services.csfloat.reconcileBuying(accountId));
     // Last: a confirmation is judged on the listing or offer the walks above have just written.

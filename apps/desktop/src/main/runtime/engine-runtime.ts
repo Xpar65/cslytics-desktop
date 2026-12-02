@@ -9,7 +9,7 @@ import {
   type CheckoutHost,
   type CheckoutRequest
 } from '@cslytics/adapters-steam';
-import { CsfloatAccountAdapter, CsfloatBuyOrderAdapter, CsfloatListingAdapter, CsfloatInventoryAdapter, CsfloatTradeAdapter, CsfloatTransport } from '@cslytics/adapters-csfloat';
+import { CsfloatAccountAdapter, CsfloatBuyOrderAdapter, CsfloatListingAdapter, CsfloatInventoryAdapter, CsfloatMarketAdapter, CsfloatTradeAdapter, CsfloatTransport } from '@cslytics/adapters-csfloat';
 import { acquireRuntimeLock, createRuntimeDispatch, openTradingRecord, releaseRuntimeLock, RuntimeClock, type RuntimeCommand } from '@cslytics/runtime';
 import { clearAccount, purgeRequestFrom, type PurgeOutcome } from './account-clear.js';
 import { SchemaBackupError, SchemaNewerThanAppError, TradingEngine, type EngineDatabase } from '@cslytics/engine';
@@ -132,7 +132,8 @@ const persona = new SteamPersonaAdapter(clients);
 const csfloatTransport = new CsfloatTransport();
 const csfloat = { account: new CsfloatAccountAdapter(vault,csfloatTransport), listings: new CsfloatListingAdapter(vault,csfloatTransport),
   buyOrders: new CsfloatBuyOrderAdapter(vault,csfloatTransport),
-  inventory: new CsfloatInventoryAdapter(vault,csfloatTransport), trades: new CsfloatTradeAdapter(vault,csfloatTransport), vault };
+  inventory: new CsfloatInventoryAdapter(vault,csfloatTransport), trades: new CsfloatTradeAdapter(vault,csfloatTransport),
+  market: new CsfloatMarketAdapter(vault,csfloatTransport), vault };
 const ports: EnginePorts = { auth, gc, market, trade, inGameStore, persona, clock, csfloat };
 const database = await openRecord(dbPath);
 const engine = new TradingEngine(database, ports);

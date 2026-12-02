@@ -183,6 +183,8 @@ export const engine = {
   connectHost: (request: { url: string; label: string; token: string }) =>
     invoke<import('../../shared/api.js').EngineStatus>({ type: 'engine.connect', ...request }),
   disconnectHost: () => invoke<import('../../shared/api.js').EngineStatus>({ type: 'engine.disconnect' }),
+  /** Deletes the saved host and its token; the local engine keeps running, so nothing reloads. */
+  forgetHost: () => invoke<import('../../shared/api.js').EngineStatus>({ type: 'engine.forget' }),
   /** The pages a connected host serves; none for a local engine. */
   hostPages: () => invoke<import('../../shared/api.js').HostPage[]>({ type: 'engine.pages' }),
   /** Shows one host page in a view over the frame at these window pixels; the same page only moves. */
@@ -194,8 +196,9 @@ export const engine = {
     invoke<import('../../shared/market.js').PortfolioValuation>({ type: 'portfolio.valuation', accountIds: [...accountIds] }),
   marketStatus: () => invoke<import('@cslytics/market-data').SchedulerStatus>({ type: 'market.status' }),
   marketFx: () => invoke<import('@cslytics/market-data').FxRates | null>({ type: 'market.fx' }),
-  portfolioHistory: (accountIds: readonly string[]) =>
-    invoke<import('../../shared/market.js').MarketHistoryRow[]>({ type: 'portfolio.history', accountIds: [...accountIds] }),
+  /** What the accounts were worth over a range, as main's record draws it: the series, added and converted. */
+  readHistory: (accountIds: readonly string[], range: import('../../shared/market.js').HistoryRange) =>
+    invoke<import('../../shared/market.js').ValuationHistory>({ type: 'portfolio.history', accountIds: [...accountIds], range }),
   itemPage: (name: string, accountIds: readonly string[]) =>
     invoke<import('../../shared/market.js').ItemPage>({ type: 'item.page', name, accountIds: [...accountIds] }),
   /** The open item page's poll: asks for the name and returns the newest book held. */
@@ -204,6 +207,8 @@ export const engine = {
   itemHistory: (name: string) => invoke<import('../../shared/market.js').ItemHistory>({ type: 'item.history', name }),
   /** The published float curve for a name on Steam or CSFloat, or a recorded absence. */
   itemCurve: (name: string, venue: 'steam' | 'csfloat' = 'steam') => invoke<import('../../shared/market.js').ItemCurve>({ type: 'item.curve', name, venue }),
+  itemCsfloatBook: (name: string, accountId: string) => invoke<import('../../shared/market.js').CsfloatBookAnswer>({ type: 'item.csfloat', name, accountId, part: 'book' }),
+  itemCsfloatSales: (name: string, accountId: string) => invoke<import('../../shared/market.js').CsfloatSalesAnswer>({ type: 'item.csfloat', name, accountId, part: 'sales' }),
   /** The market names one item is sold under, each with the units the scope holds. */
   itemVariants: (name: string, accountIds: readonly string[]) =>
     invoke<import('../../shared/market.js').ItemVariants>({ type: 'item.variants', name, accountIds: [...accountIds] }),

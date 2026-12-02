@@ -24,6 +24,13 @@ import {
   STORE_RESULT_OK,
   storeResultName
 } from './in-game-store-protocol.js';
+import {
+  approvalUrl,
+  installMicroTxnHandler,
+  MICROTXN_AUTH_REQUEST_EVENT,
+  sendMicroTxnAuthorize,
+  type MicroTxnAuthRequest
+} from './microtxn.js';
 
 /**
  * Where the account holder approves a Steam checkout.
@@ -52,6 +59,29 @@ export interface CheckoutHost {
 export const STORE_PURCHASE_TYPE = 0;
 
 /**
+ * How long an approval waits for Steam's authorisation request when the init reply named no page.
+ * It arrived about 50 ms before the init reply in the one purchase measured (2026-10-16).
+ */
+export const MICROTXN_REQUEST_WAIT_MS = 15_000;
+
+/** The pause between telling Steam a transaction was authorised and asking the GC to deliver. */
+export const MICROTXN_AUTHORIZE_SETTLE_MS = 300;
+
+/** One open transaction's checkout, held in memory only (STORE-13). */
+type OpenCheckout = {
+  /** The page the init reply named; empty on every live purchase measured so far. */
+  url: string;
+  /** What the purchase was submitted at, in the wallet currency's minor units. */
+  requestedTotalCents: number;
+  /** Steam's transaction id, once its authorisation request for this transaction has been seen. */
+  transId: string | null;
+  approved: boolean;
+  authorised: boolean;
+};
+
+type SeenAuthRequest = MicroTxnAuthRequest & { receivedAtMs: number };
+
+/**
  * The CS2 in-game store over the account's existing GC session.
  *
  * Four raw GC messages and one human step. Everything here reports an attempt: `initPurchase`
@@ -63,7 +93,11 @@ export const STORE_PURCHASE_TYPE = 0;
  * engine can ask for approval by transaction id and the URL never becomes a stored fact.
  */
 export class SteamInGameStoreAdapter implements SteamInGameStorePort {
-  private readonly checkouts = new Map<string, string>();
+  private readonly checkouts = new Map<string, OpenCheckout>();
+  /** Steam's recent authorisation requests per account, newest last, and who is waiting for one. */
+  private readonly authRequests = new Map<string, SeenAuthRequest[]>();
+  private readonly authWaiters = new Map<string, Set<() => void>>();
+  private readonly watched = new WeakSet<object>();
 
   constructor(
     private readonly gc: SteamGcAdapter,
@@ -92,6 +126,8 @@ export class SteamInGameStoreAdapter implements SteamInGameStorePort {
   async initPurchase(accountId: AccountId, request: StorePurchaseInitRequest): Promise<MutationOutcome> {
     const client = this.liveClient(accountId);
     if (!client) return { kind: 'DEFINITIVELY_REJECTED', reason: 'gc-disconnected', raw: null };
+    // Before the send: Steam's authorisation request can arrive ahead of the init reply.
+    this.watch(accountId, client);
     const body = encodeStorePurchaseInit({
       country: '',
       language: request.language,
@@ -120,7 +156,13 @@ export class SteamInGameStoreAdapter implements SteamInGameStorePort {
     if (decoded.result !== STORE_RESULT_OK || decoded.txn_id === '0' || decoded.txn_id === '') {
       return { kind: 'DEFINITIVELY_REJECTED', reason: `store-init-${storeResultName(decoded.result)}`, raw };
     }
-    this.checkouts.set(checkoutKey(accountId, decoded.txn_id), decoded.url);
+    this.checkouts.set(checkoutKey(accountId, decoded.txn_id), {
+      url: decoded.url,
+      requestedTotalCents: request.lines.reduce((sum, line) => sum + line.costInLocalCurrencyCents, 0),
+      transId: null,
+      approved: false,
+      authorised: false
+    });
     return {
       kind: 'SUBMITTED',
       evidence: 'StorePurchaseInitResponse named a transaction; nothing is charged or delivered until it is approved and finalised',
@@ -129,19 +171,42 @@ export class SteamInGameStoreAdapter implements SteamInGameStorePort {
   }
 
   async awaitApproval(accountId: AccountId, txnId: string, timeoutMs: number): Promise<StoreApprovalOutcome> {
-    const url = this.checkouts.get(checkoutKey(accountId, txnId));
-    if (!url) {
-      // A restart forgets the URL on purpose: it was never stored. The transaction is still
+    const checkout = this.checkouts.get(checkoutKey(accountId, txnId));
+    if (!checkout) {
+      // A restart forgets the checkout on purpose: it was never stored. The transaction is still
       // Steam's, and the engine's answer is to cancel it rather than to guess a page.
       throw new Error('No checkout is open for this transaction in this process; cancel the purchase and submit it again');
     }
+    let url = checkout.url;
+    if (!url) {
+      // The page is Steam's to name. Its authorisation request carries the transaction id the
+      // page is filed under and the total it will charge; a page is never guessed from the GC's id.
+      const request = await this.authRequestFor(accountId, txnId, Math.min(timeoutMs, MICROTXN_REQUEST_WAIT_MS));
+      if (!request) {
+        throw new Error('Steam sent no authorisation request for this transaction; cancel the purchase and submit it again');
+      }
+      if (request.totalCents !== null && request.totalCents !== checkout.requestedTotalCents) {
+        return { kind: 'declined', reason: 'Steam quoted a different total for this purchase than the one submitted' };
+      }
+      checkout.transId = request.transId;
+      url = approvalUrl(request.transId);
+    }
     const web = await this.clients.getWebSession(accountId);
-    return this.checkout.approve({ accountId, txnId, url, cookies: web.cookies, timeoutMs });
+    const outcome = await this.checkout.approve({ accountId, txnId, url, cookies: web.cookies, timeoutMs });
+    if (outcome.kind === 'approved') checkout.approved = true;
+    return outcome;
   }
 
   async finalizePurchase(accountId: AccountId, txnId: string): Promise<MutationOutcome> {
     const client = this.liveClient(accountId);
     if (!client) return { kind: 'DEFINITIVELY_REJECTED', reason: 'gc-disconnected', raw: null };
+    // The order the one measured purchase took: the page approved, Steam told so, then the GC
+    // asked to deliver. Whether the middle step is needed is not known, so it is kept.
+    const checkout = this.checkouts.get(checkoutKey(accountId, txnId));
+    if (checkout?.transId && checkout.approved && !checkout.authorised) {
+      checkout.authorised = sendMicroTxnAuthorize(client, checkout.transId);
+      if (checkout.authorised) await new Promise<void>((resolve) => setTimeout(resolve, MICROTXN_AUTHORIZE_SETTLE_MS));
+    }
     let payload: Buffer;
     try {
       payload = await this.exchange(client, STORE_MSG.StorePurchaseFinalize, encodeStorePurchaseFinalize(txnId),
@@ -191,6 +256,41 @@ export class SteamInGameStoreAdapter implements SteamInGameStorePort {
     }
     this.checkouts.delete(checkoutKey(accountId, txnId));
     return { kind: 'SUBMITTED', evidence: 'StorePurchaseCancelResponse accepted; the reservation returns only on later wallet and inventory evidence', raw };
+  }
+
+  /** Listens, once per client, for Steam's authorisation requests on this account. */
+  private watch(accountId: AccountId, client: SteamClient): void {
+    if (this.watched.has(client)) return;
+    this.watched.add(client);
+    installMicroTxnHandler(client);
+    client.on(MICROTXN_AUTH_REQUEST_EVENT, (request: MicroTxnAuthRequest) => {
+      const seen = this.authRequests.get(accountId) ?? [];
+      seen.push({ ...request, receivedAtMs: Date.now() });
+      this.authRequests.set(accountId, seen.slice(-8));
+      for (const wake of this.authWaiters.get(accountId) ?? []) wake();
+    });
+  }
+
+  /**
+   * Steam's authorisation request for one GC transaction: the one whose `OrderID` is that
+   * transaction. Waits for it up to `timeoutMs` and answers null when none came.
+   */
+  private async authRequestFor(accountId: AccountId, txnId: string, timeoutMs: number): Promise<MicroTxnAuthRequest | null> {
+    const find = (): MicroTxnAuthRequest | null => (this.authRequests.get(accountId) ?? []).find((request) => request.orderId === txnId) ?? null;
+    const found = find();
+    if (found) return found;
+    return new Promise<MicroTxnAuthRequest | null>((resolve) => {
+      const waiters = this.authWaiters.get(accountId) ?? new Set<() => void>();
+      this.authWaiters.set(accountId, waiters);
+      const done = (request: MicroTxnAuthRequest | null): void => {
+        clearTimeout(timer);
+        waiters.delete(wake);
+        resolve(request);
+      };
+      const wake = (): void => { const request = find(); if (request) done(request); };
+      const timer = setTimeout(() => done(null), timeoutMs);
+      waiters.add(wake);
+    });
   }
 
   private liveClient(accountId: AccountId): SteamClient | null {

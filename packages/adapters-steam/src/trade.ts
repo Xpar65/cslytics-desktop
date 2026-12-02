@@ -118,6 +118,17 @@ export class SteamTradeAdapter implements SteamTradePort {
   }
 
   /**
+   * The recipient's side of `cancelOffer`: the same `sessionid`-only body to `/decline`, which is the
+   * request steam-tradeoffer-manager makes for an offer that is not its own (corpus
+   * `steamcommunity.trade.cancel-decline`). Steam's answer to a decline has not been captured, so a
+   * reply that is neither the offer id nor a refusal is ambiguous, and the walk decides.
+   */
+  declineOffer(accountId: AccountId, offerId: string): Promise<MutationOutcome> {
+    if (!/^\d+$/.test(offerId)) throw new Error('Invalid trade offer identifier');
+    return this.mutate(accountId, 'decline', `/tradeoffer/${offerId}/decline`, {}, `/tradeoffer/${offerId}/`);
+  }
+
+  /**
    * One Community request. A mutation never follows a redirect; a read follows a few within
    * steamcommunity.com.
    *
@@ -162,7 +173,7 @@ export class SteamTradeAdapter implements SteamTradePort {
     throw new Error(`Steam Community redirected a trade read too many times (${hops.join(' → ')})`);
   }
 
-  private async mutate(accountId: AccountId, operation: 'send' | 'accept' | 'cancel', path: string, fields: Record<string, string>, referer: string): Promise<MutationOutcome> {
+  private async mutate(accountId: AccountId, operation: 'send' | 'accept' | 'cancel' | 'decline', path: string, fields: Record<string, string>, referer: string): Promise<MutationOutcome> {
     // Steam accepts duplicate offers for the same asset. NEVER retry this HTTP call.
     try {
       const response = await this.community(accountId, path, fields, referer);

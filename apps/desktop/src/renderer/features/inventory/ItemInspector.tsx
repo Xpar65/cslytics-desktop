@@ -23,6 +23,7 @@ import { VENUE_ID, VENUE_LABEL } from '../../lib/marketplaces.js';
 import { repriceBlocked, stageListing, type StagedListing } from '../listings/listing-actions.js';
 import { Money, type NamedListing } from '../listings/listing-parts.js';
 import { listingsOf, useHoldingListings } from './holding-listings.js';
+import { ROSTER_PAGE, RosterMore } from '../../components/RosterMore.js';
 import { UnitFill, UnitName } from './UnitParts.js';
 import { ItemMoreDetails } from './ItemMoreDetails.js';
 import { isStorageUnit, itemName, unitOfItem } from './storage-unit.js';
@@ -139,6 +140,7 @@ export function ItemInspector({ accountIds, accounts, units, selection, subject,
   const [destinationAccount, setDestinationAccount] = useState('');
   const [group, setGroup] = useState<ActionGroup | null>(null);
   const [openRow, setOpenRow] = useState<string | null>(null);
+  const [rosterShown, setRosterShown] = useState(ROSTER_PAGE);
   const lastSubject = useRef<string | null>(null);
   const transferAsked = useRef<TransferAsked>(null);
   const refreshWork = useWorkRefresh();
@@ -160,6 +162,9 @@ export function ItemInspector({ accountIds, accounts, units, selection, subject,
     lastSubject.current = subjectKey;
     setOpenRow(subjectKey);
   }
+  // A roster that has emptied or come down to one item starts again from its first page, so the
+  // next Select all draws one page however far down the last roster was read.
+  if (rows.length <= 1 && rosterShown !== ROSTER_PAGE) setRosterShown(ROSTER_PAGE);
   const count = selectionQuantity(selection) || rows.length;
   const frozen = Boolean(selection.manifest);
   // The Steam order book for the roster row open, read live while it is on screen and for no other
@@ -272,8 +277,22 @@ export function ItemInspector({ accountIds, accounts, units, selection, subject,
   }, [asked]);
 
   if (rows.length === 0) {
+    // A frozen selection has no rows in the window: the engine holds its members. It is still a
+    // selection, and this panel is where its count is read.
     return <aside className="inspector" aria-label="Item inspector">
-      <Empty icon="package" title="No item selected" />
+      {frozen ? (
+        <>
+          <div className="inspector-hero">
+            <span className="panel-icon"><Icon name="list-checks" size={18} /></span>
+            <div className="inspector-hero-text">
+              <div className="inspector-name">{plural(count, 'item')} selected</div>
+            </div>
+          </div>
+          <div className="inspector-where">
+            <Caption icon="lock">This selection is frozen: a later inventory change will not add to it.</Caption>
+          </div>
+        </>
+      ) : <Empty icon="package" title="No item selected" />}
     </aside>;
   }
 
@@ -287,6 +306,9 @@ export function ItemInspector({ accountIds, accounts, units, selection, subject,
   }));
   const combined = intersect(verdicts);
   const groups = groupsFor(verdicts);
+  // The roster draws a page at a time (`ROSTER_PAGE`), and always reaches the card that is open.
+  const openIndex = openRow === null ? -1 : verdicts.findIndex(({ row }) => selectionKey(row) === openRow);
+  const rosterDrawn = Math.min(verdicts.length, Math.max(rosterShown, openIndex + 1));
   // A group the selection no longer offers falls away rather than lingering as a chosen tab over
   // an empty panel: clicking another tile is how a person changes their mind about the verb too.
   const chosen = group && groups.allowed.includes(group) ? group : null;
@@ -712,7 +734,7 @@ export function ItemInspector({ accountIds, accounts, units, selection, subject,
          glance — where it is, its wear, whether it is locked — and opens for the rest. The X
          drops that one handle; it is a sibling of the expand button so the markup stays valid. */
       <ul className="inspector-roster" aria-label="Selected items">
-        {verdicts.map(({ row, verdict }) => {
+        {verdicts.slice(0, rosterDrawn).map(({ row, verdict }) => {
           const key = selectionKey(row);
           const open = openRow === key;
           const rowLock = lockOf(row, now);
@@ -782,6 +804,9 @@ export function ItemInspector({ accountIds, accounts, units, selection, subject,
             </li>
           );
         })}
+        {rosterDrawn < verdicts.length ? (
+          <RosterMore key={rosterDrawn} shown={rosterDrawn} total={verdicts.length} onMore={() => setRosterShown(rosterDrawn + ROSTER_PAGE)} />
+        ) : null}
       </ul>
     )}
   </aside>;

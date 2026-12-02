@@ -1,9 +1,10 @@
 import { KIT_ATTRIBUTES_BY_ITEM, KIT_ATTRIBUTES_BY_QUALITY } from '@cslytics/ports';
 import { TransferStore } from '../../db/transfers.js';
+import { OFFER_RESPONSE_COMMANDS, type OfferResponse } from '../../db/trades.js';
 import { CsfloatStore } from '../../db/csfloat.js';
 import type { EngineDatabase } from '../../db/database.js';
 import { surfaceCoverage, type SurfaceCoverage } from './coverage.js';
-import { assertAccountScope, bounded, queryPage, type PageEnvelope, type Param } from './paging.js';
+import { PAGE_READS, assertAccountScope, bounded, queryPage, type PageEnvelope, type Param } from './paging.js';
 import { matchSql } from './waiting.js';
 
 /**
@@ -70,6 +71,16 @@ export type TradeFlow = 'out' | 'in' | 'both' | 'none';
 export type TradeFlowFilter = 'out' | 'in';
 export const TRADE_FLOWS: readonly TradeFlow[] = ['out', 'in', 'both', 'none'];
 
+/**
+ * The list's first order, before time: 4 an offer the account received that the newest complete
+ * offers walk lists open, and that no transfer of this app's is accepting on its own — the one kind of
+ * trade that waits on the person — then 3 any other pending trade coming in (a received offer past
+ * that point, or a trade seen only in history that brings items), 2 any other pending trade, 1 a trade
+ * in its reversal period, and 0 everything past. Pending is the `to-be-confirmed` stage: nothing has
+ * moved yet, or nothing Steam said proves it did.
+ */
+export type TradeRank = 0 | 1 | 2 | 3 | 4;
+
 export type TradeListRequest = {
   accountIds: readonly string[];
   /** Only what is still moving, or only what has finished; every trade when absent. */
@@ -83,8 +94,11 @@ export type TradeListRequest = {
 };
 
 export type TradeSummaryRequest = { accountIds: readonly string[] };
-/** How many entries each stage, origin and flow holds in a scope, for the filters' counts. */
-export type TradeSummary = { counts: Array<{ phase: TradePhase; stage: TradeStage; origin: TradeOriginClass; flow: TradeFlow; count: number }> };
+/**
+ * How many entries each stage, origin, flow and rank holds in a scope: the filters' counts, and the
+ * offers waiting on the person (rank 4) that the navigation counts.
+ */
+export type TradeSummary = { counts: Array<{ phase: TradePhase; stage: TradeStage; origin: TradeOriginClass; flow: TradeFlow; rank: TradeRank; count: number }> };
 
 /** An item as a list row previews it: its side and identity keys, named by the host like the row's first item. */
 export type TradePreview = Pick<TradeItemRow, 'side' | 'identitySource' | 'matchKey' | 'defIndex' | 'paintIndex' | 'quality' | 'paintWear' | 'hashName'>;
@@ -109,6 +123,8 @@ export type TradeListRow = {
   flow: TradeFlow;
   /** 0 when the newest complete offers walk no longer lists this offer. */
   listed: number;
+  /** Where the list puts the trade before its time (`TradeRank`): what waits on the person first. */
+  rank: TradeRank;
   sortAt: string;
   createdAt: string;
   /** When the offer was accepted or the trade began, once it was. */
@@ -195,6 +211,14 @@ export type TradeItemGroup = {
   hashName: string | null;
 };
 
+/**
+ * A person's latest answer to an offer they received, read from the hop that carries it
+ * (requirements §3.7.2): what was asked, where it stands, and the reason when it waits on the phone
+ * or failed. A hop that is `DONE` was proved by a walk; until then the offer reads as Steam last
+ * showed it.
+ */
+export type TradeOfferAnswer = { response: OfferResponse; state: string; reason: string | null; at: string };
+
 export type TradeTransferLink = {
   commandId: string;
   sourceAccountId: string;
@@ -249,6 +273,8 @@ export type TradeEntry = TradeListRow & {
   /** The latest trade protection on a received holding, when a walk has seen one. */
   tradeProtectedUntil: string | null;
   transfer: TradeTransferLink | null;
+  /** The person's latest accept or decline of a received offer, or null when none was asked for. */
+  answer: TradeOfferAnswer | null;
   csfloat: TradeCsfloatLink[];
   coverage: SurfaceCoverage[];
   timeline: TradeTimelineRow[];
@@ -287,7 +313,7 @@ type EntryBase = {
   accountId: string; entryKey: string; offerId: string | null; tradeId: string | null;
   direction: 'SENT' | 'RECEIVED' | null; offerStatus: string | null; tradeStatus: string | null;
   counterpartySteamId64: string | null; peerAccountId: string | null; phase: TradePhase; stage: TradeStage;
-  originClass: TradeOriginClass; flow: TradeFlow; listed: number; sortAt: string; createdAt: string; acceptedAt: string | null;
+  originClass: TradeOriginClass; flow: TradeFlow; listed: number; rank: TradeRank; sortAt: string; createdAt: string; acceptedAt: string | null;
   settlesAt: string | null; reversesTradeId: string | null; transferState: string | null;
 };
 
@@ -297,6 +323,44 @@ type EntryFilter = {
   phase?: TradePhase | undefined; stage?: TradeStage | undefined; origin?: TradeOriginClass | undefined; flow?: TradeFlowFilter | undefined;
   entry?: { accountId: string; entryKey: string } | undefined; collapse?: boolean | undefined;
 };
+
+/*
+ * What the trade list asks of each row it decorates, and of each entry it lists, each naming the index it seeks. Sorted
+ * by trade id, two of these were planned onto `csfloat_trade`'s primary key on a record without statistics, so every row
+ * scanned every CSFloat trade of the account: 75 % of a host's CPU at 8,700 trades and 1.3 s a page of 250 (a host's
+ * bench, 2026-11-21). An index named is one no planner can trade for an order; a missing one fails the statement rather
+ * than scanning. Registered in `tests/unit/query-plans.registry.ts`, word for word.
+ */
+/** The CSFloat trades that name a Steam offer. */
+const CSFLOAT_BY_OFFER_SQL = `SELECT trade_id, listing_id, asset_id, state_word AS state, seller_steam_id, data_json, offer_id FROM csfloat_trade INDEXED BY csfloat_trade_offer
+      WHERE account_id=? AND offer_id=? ORDER BY trade_id`;
+
+/** The CSFloat trades of the assets one trade's lines moved: the lines first, then each asset's trades. */
+function csfloatByLinesSql(lines: { sql: string; index: string }): string {
+  return `SELECT c.trade_id, c.listing_id, c.asset_id, c.state_word AS state, c.seller_steam_id, c.data_json, c.offer_id, l.side AS side
+      FROM trade_line l INDEXED BY ${lines.index} CROSS JOIN csfloat_trade c INDEXED BY csfloat_trade_asset ON c.account_id=l.account_id AND c.asset_id=l.asset_id
+      WHERE ${lines.sql} ORDER BY c.trade_id`;
+}
+
+/** The send hop that put an offer up, from the account that sent it. */
+const TRANSFER_SENT_SQL = `SELECT s.command_id, s.account_id FROM work_step s INDEXED BY work_step_offer JOIN transfer_detail d ON d.step_id=s.id
+    WHERE s.kind='SEND' AND s.account_id=? AND s.offer_id=? LIMIT 1`;
+/** The send hop that put an offer up, from the account it was sent to. */
+const TRANSFER_RECEIVED_SQL = `SELECT s.command_id, s.account_id FROM transfer_detail d INDEXED BY transfer_detail_destination CROSS JOIN work_step s ON s.id=d.step_id
+    WHERE s.kind='SEND' AND d.destination_account_id=? AND s.offer_id=? LIMIT 1`;
+
+/**
+ * Whether a CSFloat trade sold or bought the asset of one of an entry's lines, with the entry's counterparty on the other
+ * side: one set of lines (a trade's or an offer's) by its own index, then each asset's trades by theirs.
+ */
+function soldOrBoughtBy(index: 'trade_line_trade' | 'trade_line_offer', lines: string): string {
+  return `EXISTS (
+            SELECT 1 FROM trade_line l INDEXED BY ${index} CROSS JOIN csfloat_trade c INDEXED BY csfloat_trade_asset ON c.account_id=l.account_id AND c.asset_id=l.asset_id
+              JOIN account a ON a.id=l.account_id
+            WHERE l.account_id=e.accountId AND ${lines}
+              AND ((c.seller_steam_id=a.steam_id64 AND l.side='GIVE' AND json_extract(c.data_json,'$.buyerSteamId')=e.counterpartySteamId64)
+                OR (c.seller_steam_id<>a.steam_id64 AND l.side='RECEIVE' AND c.seller_steam_id=e.counterpartySteamId64)))`;
+}
 
 /**
  * Every trade in a scope, as entries.
@@ -368,20 +432,18 @@ function entriesSql(accounts: readonly string[], asOf: string, where: EntryFilte
           (SELECT s.state FROM work_step s WHERE s.account_id=e.accountId AND s.kind='SEND' AND s.offer_id=e.offerId),
           (SELECT s.state FROM work_step s JOIN transfer_detail d ON d.step_id=s.id WHERE d.destination_account_id=e.accountId AND s.offer_id=e.offerId LIMIT 1)) END AS transferState,
         CASE WHEN e.offerId IS NOT NULL AND (
-            EXISTS (SELECT 1 FROM work_step s JOIN transfer_detail d ON d.step_id=s.id WHERE s.offer_id=e.offerId AND e.accountId IN (s.account_id, d.destination_account_id))
+            EXISTS (SELECT 1 FROM work_step s INDEXED BY work_step_offer JOIN transfer_detail d ON d.step_id=s.id WHERE s.account_id=e.accountId AND s.offer_id=e.offerId)
+            OR EXISTS (SELECT 1 FROM transfer_detail d INDEXED BY transfer_detail_destination CROSS JOIN work_step s ON s.id=d.step_id
+              WHERE d.destination_account_id=e.accountId AND s.offer_id=e.offerId)
             OR (e.message LIKE 'CSlytics transfer %' AND EXISTS (SELECT 1 FROM work_step s JOIN transfer_detail d ON d.step_id=s.id WHERE s.command_id=substr(e.message, 19)
               AND s.offer_id IS NULL AND e.accountId IN (s.account_id, d.destination_account_id)))) THEN 1 ELSE 0 END AS transferBatch,
         CASE WHEN (e.offerId IS NOT NULL AND (
             EXISTS (SELECT 1 FROM csfloat_trade c WHERE c.account_id=e.accountId AND c.offer_id=e.offerId)
             OR EXISTS (SELECT 1 FROM work_step s JOIN csfloat_trade c ON c.account_id=s.account_id AND c.trade_id=s.target_id
               WHERE s.account_id=e.accountId AND s.kind='CSFLOAT_SEND' AND s.offer_id=e.offerId)))
-          OR (e.counterpartySteamId64 IS NOT NULL AND EXISTS (
-            SELECT 1 FROM trade_line l JOIN csfloat_trade c ON c.account_id=l.account_id AND c.asset_id=l.asset_id
-              JOIN account a ON a.id=l.account_id
-            WHERE l.account_id=e.accountId
-              AND ((e.tradeId IS NOT NULL AND l.trade_id=e.tradeId) OR (e.offerId IS NOT NULL AND l.offer_id=e.offerId AND l.trade_id IS NULL))
-              AND ((c.seller_steam_id=a.steam_id64 AND l.side='GIVE' AND json_extract(c.data_json,'$.buyerSteamId')=e.counterpartySteamId64)
-                OR (c.seller_steam_id<>a.steam_id64 AND l.side='RECEIVE' AND c.seller_steam_id=e.counterpartySteamId64))))
+          OR (e.counterpartySteamId64 IS NOT NULL AND (
+            (e.tradeId IS NOT NULL AND ${soldOrBoughtBy('trade_line_trade', 'l.trade_id=e.tradeId')})
+            OR (e.offerId IS NOT NULL AND ${soldOrBoughtBy('trade_line_offer', 'l.offer_id=e.offerId AND l.trade_id IS NULL')})))
           THEN 1 ELSE 0 END AS marketplace,
         CASE WHEN e.direction='SENT' THEN 0 WHEN e.offerId IS NOT NULL THEN 1 ELSE 2 END AS canon,
         CASE WHEN (e.tradeId IS NOT NULL AND EXISTS (SELECT 1 FROM trade_line l WHERE l.account_id=e.accountId AND l.trade_id=e.tradeId AND l.side='GIVE'))
@@ -410,10 +472,15 @@ function entriesSql(accounts: readonly string[], asOf: string, where: EntryFilte
       FROM x
     ),
     z AS (
-      SELECT y.*, CASE WHEN stage IN ('to-be-confirmed','reversal-period') THEN 'current' ELSE 'past' END AS phase FROM y
+      SELECT y.*, CASE WHEN stage IN ('to-be-confirmed','reversal-period') THEN 'current' ELSE 'past' END AS phase,
+        CASE WHEN stage='to-be-confirmed' AND direction='RECEIVED' AND offerStatus='ACTIVE' AND listed=1
+            AND (transferState IS NULL OR transferState IN (${SETTLED_TRANSFER_STATES})) THEN 4
+          WHEN stage='to-be-confirmed' AND (direction='RECEIVED' OR (direction IS NULL AND flow='in')) THEN 3
+          WHEN stage='to-be-confirmed' THEN 2 WHEN stage='reversal-period' THEN 1 ELSE 0 END AS rank
+      FROM y
     )
     SELECT accountId, entryKey, offerId, tradeId, direction, offerStatus, tradeStatus, counterpartySteamId64, peerAccountId,
-      phase, stage, originClass, flow, listed, sortAt, createdAt, acceptedAt, settlesAt, reversesTradeId, transferState
+      phase, stage, originClass, flow, listed, rank, sortAt, createdAt, acceptedAt, settlesAt, reversesTradeId, transferState
     FROM z${conditions.length ? ` WHERE ${conditions.join(' AND ')}` : ''}`;
   return { sql, params };
 }
@@ -429,10 +496,15 @@ function lineScope(database: EngineDatabase, base: Pick<EntryBase, 'accountId' |
   return null;
 }
 
-function lineWhere(scope: LineScope, alias = 'l'): { sql: string; params: Param[] } {
+/**
+ * One trade's lines as a predicate, and the index it seeks (`index`, for `INDEXED BY`): a trade's lines by
+ * `trade_line_trade`, an offer's by `trade_line_offer`. Named, so no planner without statistics can walk the account's
+ * every line in some other index's order instead.
+ */
+function lineWhere(scope: LineScope, alias = 'l'): { sql: string; params: Param[]; index: 'trade_line_trade' | 'trade_line_offer' } {
   return scope.source === 'trade'
-    ? { sql: `${alias}.account_id=? AND ${alias}.trade_id=?`, params: [scope.accountId, scope.id] }
-    : { sql: `${alias}.account_id=? AND ${alias}.offer_id=? AND ${alias}.trade_id IS NULL`, params: [scope.accountId, scope.id] };
+    ? { sql: `${alias}.account_id=? AND ${alias}.trade_id=?`, params: [scope.accountId, scope.id], index: 'trade_line_trade' }
+    : { sql: `${alias}.account_id=? AND ${alias}.offer_id=? AND ${alias}.trade_id IS NULL`, params: [scope.accountId, scope.id], index: 'trade_line_offer' };
 }
 
 /**
@@ -488,8 +560,8 @@ function resolvedLinesSql(scope: LineScope): { sql: string; params: Param[] } {
             ${peer} AS peerId,
             COALESCE(
               (SELECT t.trade_id FROM csfloat_trade t WHERE t.account_id=l.account_id AND t.asset_id=l.asset_id AND t.offer_id=l.offer_id LIMIT 1),
-              (SELECT t.trade_id FROM csfloat_trade t WHERE t.account_id=l.account_id AND t.asset_id=l.asset_id ORDER BY t.trade_id DESC LIMIT 1)) AS cfId
-          FROM trade_line l WHERE ${lines.sql}
+              (SELECT t.trade_id FROM csfloat_trade t INDEXED BY csfloat_trade_asset WHERE t.account_id=l.account_id AND t.asset_id=l.asset_id ORDER BY t.trade_id DESC LIMIT 1)) AS cfId
+          FROM trade_line l INDEXED BY ${lines.index} WHERE ${lines.sql}
         ) q
         LEFT JOIN item h ON h.local_id=COALESCE(q.ownId, q.peerId)
         LEFT JOIN csfloat_trade c ON c.account_id=q.accountId AND c.trade_id=q.cfId
@@ -529,8 +601,9 @@ function transferOf(database: EngineDatabase, base: EntryBase): TradeTransferLin
   // The send hop that put the offer up, seen from either side; its transfer's words come from the
   // hops (`TransferStore.batch`).
   type SendRow = { command_id: string; account_id: string };
-  const named = database.statement(`SELECT s.command_id, s.account_id FROM work_step s JOIN transfer_detail d ON d.step_id=s.id
-    WHERE s.kind='SEND' AND s.offer_id=? AND (s.account_id=? OR d.destination_account_id=?) LIMIT 1`).get(base.offerId, base.accountId, base.accountId) as SendRow | undefined;
+  // From the source's side or the destination's: one seek each. Asked as one `OR`, neither half could seek, and every hop
+  // that ever carried an offer was read for every row. An offer has one sender, so at most one of the two answers.
+  const named = (database.statement(TRANSFER_SENT_SQL).get(base.accountId, base.offerId) ?? database.statement(TRANSFER_RECEIVED_SQL).get(base.accountId, base.offerId)) as SendRow | undefined;
   if (named) return linkOf(database, named, 'offer-id');
   // A send whose response was lost is correlated later, by the message it carried (`orchestrate/transfer.ts`).
   // Until then the offer is still this app's transfer, and saying "other" would be the wrong answer.
@@ -565,17 +638,14 @@ function csfloatLinksOf(database: EngineDatabase, base: EntryBase, scope: LineSc
   };
   if (base.offerId) {
     // `csfloat_trade_offer` serves the lookup by the offer the venue named.
-    for (const row of database.statement(`SELECT trade_id, listing_id, asset_id, state_word AS state, seller_steam_id, data_json, offer_id FROM csfloat_trade
-      WHERE account_id=? AND offer_id=? ORDER BY trade_id`).all(base.accountId, base.offerId) as CsfloatTradeRecord[]) add(row, 'offer-id');
+    for (const row of database.statement(CSFLOAT_BY_OFFER_SQL).all(base.accountId, base.offerId) as CsfloatTradeRecord[]) add(row, 'offer-id');
     for (const row of database.statement(`SELECT c.trade_id, c.listing_id, c.asset_id, c.state_word AS state, c.seller_steam_id, c.data_json, c.offer_id
       FROM work_step s JOIN csfloat_trade c ON c.account_id=s.account_id AND c.trade_id=s.target_id
       WHERE s.account_id=? AND s.kind='CSFLOAT_SEND' AND s.offer_id=? ORDER BY c.trade_id`).all(base.accountId, base.offerId) as CsfloatTradeRecord[]) add(row, 'own-delivery');
   }
   if (scope && base.counterpartySteamId64) {
     const lines = lineWhere(scope);
-    const rows = database.statement(`SELECT c.trade_id, c.listing_id, c.asset_id, c.state_word AS state, c.seller_steam_id, c.data_json, c.offer_id, l.side AS side
-      FROM trade_line l JOIN csfloat_trade c ON c.account_id=l.account_id AND c.asset_id=l.asset_id
-      WHERE ${lines.sql} ORDER BY c.trade_id`).all(...lines.params) as Array<CsfloatTradeRecord & { side: TradeSide }>;
+    const rows = database.statement(csfloatByLinesSql(lines)).all(...lines.params) as Array<CsfloatTradeRecord & { side: TradeSide }>;
     for (const row of rows) {
       const sale = row.seller_steam_id === ownSteamId;
       const data = parseTrade(row.data_json);
@@ -614,9 +684,12 @@ function csfloatLink(row: CsfloatTradeRecord, ownSteamId: string | null, evidenc
 }
 
 /**
- * Why nothing matched. The CSFloat trades walk publishes all or nothing (`surfaces/csfloat-trades.ts`)
- * and reads every state, so a complete walk that *started* after this trade began would have held
- * its CSFloat trade if there was one. Anything less is not a check.
+ * Why nothing matched. The CSFloat trades walk publishes all or nothing (`surfaces/csfloat-trades.ts`).
+ * It reads the open states (`queued`, `pending`) on every walk and the ended ones only hourly, or when
+ * a sale it holds open has left the open states (CSF-69). So a complete walk that *started* after this
+ * trade began would have held its CSFloat trade if that sale was still open then; one that had already
+ * ended, and that the record never held open, is held only once a walk has read the history. Anything
+ * less is not a check.
  */
 function csfloatCheckOf(database: EngineDatabase, accountId: string, since: string): CsfloatCheck {
   const checked = database.statement(`SELECT started_at FROM observation WHERE account_id=? AND surface='csfloat-trades'
@@ -641,7 +714,7 @@ function decorate(database: EngineDatabase, base: EntryBase): Decorated {
   let second: TradeItemRow | undefined;
   if (scope) {
     const lines = lineWhere(scope);
-    for (const side of database.statement(`SELECT side, SUM(quantity) AS quantity FROM trade_line l WHERE ${lines.sql} GROUP BY side`)
+    for (const side of database.statement(`SELECT side, SUM(quantity) AS quantity FROM trade_line l INDEXED BY ${lines.index} WHERE ${lines.sql} GROUP BY side`)
       .all(...lines.params) as Array<{ side: TradeSide; quantity: number }>) {
       if (side.side === 'GIVE') giveQuantity = side.quantity; else receiveQuantity = side.quantity;
     }
@@ -705,20 +778,23 @@ export function pageTradeEntries(database: EngineDatabase, request: TradeListReq
     cursor: request.cursor,
     filter: { phase: request.phase ?? null, stage: request.stage ?? null, origin: request.origin ?? null, flow: request.flow ?? null },
     direction: 'desc'
-  }, 'trades-list', sql, params, ['sortAt', 'accountId', 'entryKey']);
+    // What waits on the person first, then the rest coming in, then going out, then the reversal
+    // period, then the past; newest first within each (`TradeRank`).
+  }, 'trades-list', PAGE_READS['trades-list'], sql, params, ['rank', 'sortAt', 'accountId', 'entryKey']);
   if (page.kind !== 'page') return page;
   return bounded({ ...page, rows: page.rows.map((base) => decorate(database, base).row) });
 }
 
 /**
- * How many trades each stage, origin and flow holds in a scope: the filters' counts. One pass over
- * the same entries the list pages, so a count and the list it filters cannot disagree.
+ * How many trades each stage, origin, flow and rank holds in a scope: the filters' counts, and the
+ * offers waiting on the person. One pass over the same entries the list pages, so a count and the
+ * list it filters cannot disagree.
  */
 export function summariseTrades(database: EngineDatabase, request: TradeSummaryRequest, asOf: string): TradeSummary {
   const accounts = assertAccountScope(database, request.accountIds);
   const { sql, params } = entriesSql(accounts, asOf, { collapse: true });
-  const counts = database.statement(`SELECT phase, stage, originClass AS origin, flow, COUNT(*) AS count FROM (${sql})
-    GROUP BY phase, stage, originClass, flow ORDER BY phase, stage, originClass, flow`).all(...params) as TradeSummary['counts'];
+  const counts = database.statement(`SELECT phase, stage, originClass AS origin, flow, rank, COUNT(*) AS count FROM (${sql})
+    GROUP BY phase, stage, originClass, flow, rank ORDER BY phase, stage, originClass, flow, rank`).all(...params) as TradeSummary['counts'];
   return bounded({ counts });
 }
 
@@ -754,6 +830,15 @@ export function readTradeEntry(database: EngineDatabase, request: TradeEntryRequ
     ? (database.statement('SELECT trade_id FROM executed_trade WHERE account_id=? AND reverses_trade_id=? ORDER BY initiated_at LIMIT 1').get(accountId, base.tradeId) as { trade_id: string } | undefined)?.trade_id ?? null
     : null;
   const seen = (id: number | undefined): string | null => (id === undefined ? null : database.observation(accountId, id)?.finished_at ?? null);
+  // On `work_step_offer`: the offer's own hops, the newest answer first.
+  const answer = base.offerId && base.direction === 'RECEIVED'
+    ? (database.statement(`SELECT CASE c.kind WHEN ? THEN 'accept' ELSE 'decline' END AS response, s.state AS state,
+          CASE WHEN s.state='FAILED' THEN COALESCE(s.reason, a.error) ELSE s.reason END AS reason, s.updated_at AS at
+        FROM work_step s JOIN command c ON c.id=s.command_id LEFT JOIN action a ON a.id=s.action_id
+        WHERE s.account_id=? AND s.offer_id=? AND c.kind IN (?, ?)
+        ORDER BY s.created_at DESC, s.id DESC LIMIT 1`).get(OFFER_RESPONSE_COMMANDS.accept, accountId, base.offerId,
+        OFFER_RESPONSE_COMMANDS.accept, OFFER_RESPONSE_COMMANDS.decline) as TradeOfferAnswer | undefined) ?? null
+    : null;
 
   let groups: TradeItemGroup[] = [];
   let tradeProtectedUntil: string | null = null;
@@ -795,6 +880,7 @@ export function readTradeEntry(database: EngineDatabase, request: TradeEntryRequ
     lineSource: scope?.source ?? null,
     tradeProtectedUntil,
     transfer: origin.transfer,
+    answer,
     csfloat: origin.csfloat,
     coverage: COVERAGE_SURFACES.map((surface) => surfaceCoverage(database, accountId, surface)),
     timeline,
@@ -815,10 +901,10 @@ export function pageTradeItems(database: EngineDatabase, request: TradeItemsRequ
     cursor: request.cursor,
     filter: { entryKey: base.entryKey, side: request.side, groupKey: request.groupKey ?? null }
   };
-  if (!scope) return queryPage<TradeItemRow>(database, pageRequest, 'trade-items', 'SELECT NULL AS lineKey WHERE 0', [], ['lineKey']);
+  if (!scope) return queryPage<TradeItemRow>(database, pageRequest, 'trade-items', PAGE_READS['trade-items'], 'SELECT NULL AS lineKey WHERE 0', [], ['lineKey']);
   const resolved = resolvedLinesSql(scope);
   const where = ['side=?', ...(request.groupKey === undefined ? [] : ['groupKey=?'])];
-  return queryPage<TradeItemRow>(database, pageRequest, 'trade-items',
+  return queryPage<TradeItemRow>(database, pageRequest, 'trade-items', PAGE_READS['trade-items'],
     `SELECT * FROM (${resolved.sql}) WHERE ${where.join(' AND ')}`,
     [...resolved.params, request.side, ...(request.groupKey === undefined ? [] : [request.groupKey])], ['lineKey']);
 }

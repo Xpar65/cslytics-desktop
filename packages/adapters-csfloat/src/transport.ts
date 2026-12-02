@@ -55,6 +55,12 @@ export type CsfloatRequest = {
    * may (`CsfloatBudgetState`). It never passes a spent counter, nor a route's own small-bucket reserve.
    */
   essential?: boolean;
+  /**
+   * Send `Origin: https://csfloat.com`, the venue's own site and no other value: the one capture of
+   * `POST /buy-orders/similar-orders` a developer key opened carried it (corpus
+   * `csfloat.buy-orders.similar-orders`, whose unknowns ask whether the route needs it).
+   */
+  siteOrigin?: boolean;
 };
 
 /** What one request did to the shared counter, for a host that logs or measures it. Never carries the key. */
@@ -73,6 +79,9 @@ export type CsfloatRequestEvent = {
   blocked: 'reserve' | 'spent' | 'cooldown' | null;
   rate: CsfloatRate | null;
 };
+
+/** The only Origin this transport ever sends. */
+const CSFLOAT_SITE = 'https://csfloat.com';
 
 /**
  * The share of a route's bucket left unspent. CSFloat's website draws on the account's buckets too: on 2026-10-25 a
@@ -141,7 +150,8 @@ export class CsfloatTransport {
     // One lane per route family and method: every listing, trade or buy order addressed by id
     // shares its family's cooldown, because the venue budgets the route rather than the id (a
     // buy-order edit is two a minute, `fixtures/csfloat/INDEX.md`).
-    const route = new URL(url).pathname.replace(/\/(listings|trades|buy-orders)\/\d+/, '/$1/:id');
+    // A sales history is addressed by name and budgeted by route, so every name shares one lane.
+    const route = new URL(url).pathname.replace(/\/(listings|trades|buy-orders)\/\d+/, '/$1/:id').replace(/\/history\/[^/]+\//, '/history/:name/');
     const lane = `${request.accountId ?? 'transport-contract'}:${request.method}:${route}`;
     const family = `${request.method} ${route.replace(/\/users\/\d+\//, '/users/:id/')}`;
     const essential = request.essential === true;
@@ -165,6 +175,7 @@ export class CsfloatTransport {
     if (notBefore > Date.now()) return refuse('cooldown', notBefore);
     const headers = new Headers({ Accept: 'application/json', Authorization: request.key });
     if (request.body !== undefined) headers.set('Content-Type', 'application/json');
+    if (request.siteOrigin) headers.set('Origin', CSFLOAT_SITE);
     let response: Response;
     try {
       response = await this.fetchImpl(url, {

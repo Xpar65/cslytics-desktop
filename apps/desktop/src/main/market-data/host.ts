@@ -8,14 +8,15 @@ import {
 } from '@cslytics/market-data';
 import type { FillState } from '../../shared/market.js';
 import { CurveFill, type CurveFetch } from './curves.js';
+import type { CsfloatMarketSeed } from './csfloat-market.js';
 
 /**
  * Main's composition of the market-data package (portfolio and pricing plan §3): the cache file,
  * the source, the scheduler and the FX refresh, in one object the IPC handlers talk to.
  *
  * The cache is `market.sqlite` beside `settings.json`; main is its only writer and the engine
- * runtime never opens it. A file stamped above this build is moved aside and a fresh one opened,
- * because it is a cache: the daily history in it is lost, nothing else, and the trading record is
+ * runtime never opens it. A file stamped above this build is moved aside, never deleted, and a
+ * fresh one opened: the valuation history stays in the file set aside, and the trading record is
  * untouched. A profile holding `market-seed.json` gets the Oracle source instead of Steam, which is
  * how an offline journey prices a seeded inventory without a network.
  */
@@ -37,6 +38,8 @@ export type MarketSeed = {
   /** An account's own read of a book, by account id then name, in whatever currency it says (plan D17); `null` is a session that answers none. */
   accountBooks?: Record<string, Record<string, OrderBook | null>>;
   fx?: FxRates | null;
+  /** CSFloat's market by name, in place of the reads an account's key would make (`CsfloatMarket`); a name not seeded is an empty market. */
+  csfloat?: CsfloatMarketSeed;
   /** CSlytics's member snapshot (portfolio prices plan §7.6); unset, the route answers 404. */
   prices?: PriceSnapshot;
   /** The gate's answer in place of a document: 401, 403 or 429. */
@@ -75,6 +78,8 @@ export class MarketDataHost {
   private running: Promise<void> | null = null;
   private fxTimer: ReturnType<typeof setInterval> | null = null;
   private readonly inflight = new Map<string, Promise<unknown>>();
+  /** A journey's seeded CSFloat market, when the profile carried a seed; null on a live profile. */
+  readonly seededCsfloat: CsfloatMarketSeed | null;
   /** A journey's seeded books of an account's own; empty on a live profile. */
   private readonly seededBooks: Readonly<Record<string, Readonly<Record<string, OrderBook | null>>>>;
 
@@ -127,6 +132,7 @@ export class MarketDataHost {
       this.source = new OracleMarketDataSource(world);
     }
     this.seededBooks = seed?.accountBooks ?? {};
+    this.seededCsfloat = seed === null ? null : seed.csfloat ?? {};
     this.clock = options.clock ?? SYSTEM_CLOCK;
     this.scheduler = new MarketDataScheduler({
       source: this.source,
@@ -255,11 +261,6 @@ export class MarketDataHost {
   valued(): boolean {
     const status = this.scheduler.status();
     return this.fillComplete && status.fillQueued === 0 && status.fillInFlight === 0;
-  }
-
-  /** True once every held name has been asked and nothing is in the air: the only state a day's snapshot may be written in. */
-  filled(): boolean {
-    return this.valued() && this.scheduler.status().inFlight === 0;
   }
 
   status(): SchedulerStatus {

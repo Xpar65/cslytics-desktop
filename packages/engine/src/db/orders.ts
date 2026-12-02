@@ -352,9 +352,13 @@ export class OrderStore {
     const bounded = walk.previousStartedAt !== null && Date.parse(walk.startedAt) - Date.parse(walk.previousStartedAt) <= LISTING_PRICE_COOLDOWN_MS;
     const boundedEnd = bounded ? new Date(Date.parse(walk.finishedAt) + LISTING_PRICE_COOLDOWN_MS).toISOString() : null;
     const seenIds = new Set(seen.map((row) => row.listing.listingId));
+    let changed = 0;
+    /** The listings this walk wrote, each with the row as it stood before (none for one the walk adopted or bound). */
+    const written = new Map<string, SteamListingRow | undefined>();
     for (const row of this.openSteamListings(accountId)) {
       if (!seenIds.has(row.venue_order_id!)) {
         this.sqlite.prepare(`UPDATE venue_order SET gone_obs=? WHERE account_id=? AND order_id=?`).run(observationId, accountId, row.order_id);
+        changed += 1;
       }
     }
     const satellite = this.sqlite.prepare(`INSERT INTO steam_order(account_id, order_id, buyer_price_cents, raw_bucket, reprice_ready_at, price_stated_at, price_stated_cents) VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -382,6 +386,16 @@ export class OrderStore {
       const wasActive = existing !== undefined && existing.gone_obs === null && existing.first_seen_obs !== null && existing.raw_bucket === 'ACTIVE';
       const untimed = bucket === 'ACTIVE' && (!wasActive || existing.price_cents !== receiveCents);
       const readyAt = untimed && boundedEnd !== null ? boundedEnd : existing?.reprice_ready_at ?? null;
+      // The time of the answer stays; the price it stated stays only until a walk has been let through to compare it.
+      const statedCents = unseen ? existing?.price_stated_cents ?? null : null;
+      // A listing the record already states as this walk would write it, bound to the same holding and on the book, is
+      // only seen again: it names this walk, which a create's and a delist's proof read (`surfaces/market.ts` `reconcile`).
+      // What the walk would write is what it shows, less a price an answer holds against it and with the cooldown and
+      // the owed comparison as this walk leaves them, so the walk that clears a stated price is a change.
+      if (existing && this.steamListingUnchanged(existing, { listing, bucket, localId, receiveCents, buyerCents, readyAt, statedCents })) {
+        this.sawOrder(accountId, existing.order_id, observationId);
+        continue;
+      }
       let orderId: string;
       if (own) {
         orderId = own.order_id;
@@ -398,8 +412,8 @@ export class OrderStore {
           .run(accountId, orderId, localId, assetId, listing.asset.marketHashName, listing.listingId, listing.priceReceiveCents,
             state, listing.holdUntil ?? null, now, observationId, observationId);
       }
-      // The time of the answer stays; the price it stated stays only until a walk has been let through to compare it.
-      satellite.run(accountId, orderId, buyerCents, bucket, readyAt, stated, unseen ? existing?.price_stated_cents ?? null : null);
+      satellite.run(accountId, orderId, buyerCents, bucket, readyAt, stated, statedCents);
+      written.set(orderId, existing);
       if (bucket === 'PENDING_CONFIRMATION' && !wasPending) {
         this.db.addEvent(accountId, 'listing-awaiting-phone-confirmation', { listingId: listing.listingId, localId, hashName: listing.asset.marketHashName }, now);
       }
@@ -407,13 +421,65 @@ export class OrderStore {
     const duplicates = this.sqlite.prepare(`SELECT local_id FROM venue_order o WHERE o.account_id=? AND o.local_id IS NOT NULL AND ${STEAM_LISTED_SQL}
       GROUP BY local_id HAVING COUNT(*)>1`).all(accountId) as Array<{ local_id: string }>;
     for (const duplicate of duplicates) {
+      // An order this walk did not write changes here only if it was not quarantined already; one it wrote is judged below.
+      for (const row of this.sqlite.prepare(`SELECT order_id, state, confidence FROM venue_order WHERE account_id=? AND local_id=? AND state NOT LIKE 'ENDED_%'`)
+        .all(accountId, duplicate.local_id) as Array<{ order_id: string; state: string; confidence: string }>) {
+        if (!written.has(row.order_id) && !(row.state === 'QUARANTINED' && row.confidence === 'unknown')) changed += 1;
+      }
       this.sqlite.prepare(`UPDATE venue_order SET state='QUARANTINED', confidence='unknown' WHERE account_id=? AND local_id=? AND state NOT LIKE 'ENDED_%'`)
         .run(accountId, duplicate.local_id);
       const goal = this.db.currentDesiredState(accountId, 'sell-listing', duplicate.local_id);
       if (goal) this.db.suspendGoal(accountId, goal.id, 'Conflicting open listings require review', now);
     }
-    this.db.touch(accountId, 'venue_order');
+    // A listing this walk wrote is a change when it ends the walk other than it began: a quarantined pair the walk found
+    // still on one holding is written open and quarantined again, and stands as it stood (2026-11-20 review).
+    for (const [orderId, before] of written) {
+      if (!before || !this.sameSteamListing(before, this.steamListingByOrder(accountId, orderId))) changed += 1;
+    }
+    if (changed > 0) this.db.touch(accountId, 'venue_order', changed);
+    else this.db.saw(accountId, 'venue_order');
     return contradicted;
+  }
+
+  /**
+   * Whether a listing the walk wrote stands as it stood before: every column `steamListingUnchanged` reads, and the
+   * venue's id. Public so a saboteur's store can count every rewrite.
+   */
+  sameSteamListing(before: SteamListingRow, after: SteamListingRow | undefined): boolean {
+    return after !== undefined && after.venue_order_id === before.venue_order_id && after.local_id === before.local_id && after.asset_id === before.asset_id
+      && after.hash_name === before.hash_name && after.price_cents === before.price_cents && after.state === before.state
+      && after.confidence === before.confidence && after.transactable_after === before.transactable_after
+      && (after.first_seen_obs === null) === (before.first_seen_obs === null) && after.gone_obs === before.gone_obs
+      && after.ended_at === before.ended_at && after.end_reason === before.end_reason && after.end_evidence === before.end_evidence
+      && after.buyer_price_cents === before.buyer_price_cents && after.raw_bucket === before.raw_bucket
+      && after.reprice_ready_at === before.reprice_ready_at && after.price_stated_at === before.price_stated_at
+      && after.price_stated_cents === before.price_stated_cents;
+  }
+
+  /** A Steam listing by its order id, with its satellite. */
+  private steamListingByOrder(accountId: string, orderId: string): SteamListingRow | undefined {
+    return this.sqlite.prepare(`${STEAM_LISTING_SELECT} WHERE v.account_id=? AND v.order_id=?`).get(accountId, orderId) as SteamListingRow | undefined;
+  }
+
+  /**
+   * Whether a complete market walk's read of a listing the record already binds by Steam's id changes nothing it holds:
+   * the holding it re-derives, the price, the bucket and its state, the hold, the book marks (on the book, nothing
+   * ended), the cooldown and the stated price still owed a comparison. The two prices, the cooldown and the stated
+   * price are the ones the walk would write (`observeSteamListings`), which are not always the ones it shows: a walk
+   * an answer holds back keeps the row's prices. Never the walk's own mark, `last_seen_obs`. Public so a saboteur's
+   * store can judge every listing changed.
+   */
+  steamListingUnchanged(existing: SteamListingRow, read: {
+    listing: MarketListing; bucket: SteamListingBucket; localId: string | null;
+    receiveCents: number; buyerCents: number; readyAt: string | null; statedCents: number | null;
+  }): boolean {
+    const { listing, bucket, localId } = read;
+    return existing.first_seen_obs !== null && existing.gone_obs === null && existing.local_id === localId
+      && existing.asset_id === listing.asset.assetId && existing.hash_name === listing.asset.marketHashName
+      && existing.price_cents === read.receiveCents && existing.state === STEAM_BUCKET_STATE[bucket] && existing.confidence === 'proven'
+      && existing.transactable_after === (listing.holdUntil ?? null) && existing.ended_at === null && existing.end_reason === null
+      && existing.end_evidence === null && existing.buyer_price_cents === read.buyerCents && existing.raw_bucket === bucket
+      && existing.reprice_ready_at === read.readyAt && existing.price_stated_cents === read.statedCents;
   }
 
   /**
@@ -536,15 +602,19 @@ export class OrderStore {
    */
   observeSteamBuyOrders(accountId: string, observationId: number, seen: readonly MarketBuyOrder[], now: string, statuses: VanishedStatuses = new Map()): void {
     const seenIds = new Set(seen.map((order) => order.buyOrderId));
+    // Rows this walk changed (an ending is counted by `end`, which counts itself).
+    let changed = 0;
     for (const row of this.openSteamBuyOrders(accountId)) {
       if (seenIds.has(row.venue_order_id!)) continue;
       const status = statuses.get(row.venue_order_id!);
       if (row.filled < row.quantity && status?.active === true) {
         this.sqlite.prepare(`UPDATE venue_order SET filled=MAX(filled, ?) WHERE account_id=? AND order_id=?`).run(status.purchased, accountId, row.order_id);
+        if (status.purchased > row.filled) changed += 1;
         continue;
       }
       const goneObs = row.gone_obs ?? observationId;
       this.sqlite.prepare(`UPDATE venue_order SET gone_obs=? WHERE account_id=? AND order_id=?`).run(goneObs, accountId, row.order_id);
+      if (row.gone_obs === null) changed += 1;
       const gone = { ...row, gone_obs: goneObs };
       if (row.filled >= row.quantity) {
         this.endSteamBuyOrder(accountId, gone, row.filled, observationId, now, 'book');
@@ -561,6 +631,7 @@ export class OrderStore {
         this.endSteamBuyOrder(accountId, gone, row.filled, observationId, now, 'book');
       } else if (row.state !== 'UNEXPLAINED') {
         this.sqlite.prepare(`UPDATE venue_order SET state='UNEXPLAINED', confidence='unknown' WHERE account_id=? AND order_id=?`).run(accountId, row.order_id);
+        changed += 1;
       }
     }
     const unknown = seen.filter((order) => !this.byVenueId(accountId, 'steam', order.buyOrderId));
@@ -569,6 +640,12 @@ export class OrderStore {
     for (const order of seen) {
       const filled = order.quantity - order.quantityRemaining;
       const existing = this.byVenueId(accountId, 'steam', order.buyOrderId);
+      // An order the record already states as the book showed it is only seen again: it names this walk.
+      if (existing && this.steamBuyOrderUnchanged(existing, order)) {
+        this.sawOrder(accountId, existing.order_id, observationId);
+        continue;
+      }
+      changed += 1;
       const own = existing ?? (sharedTerms.has(terms(order)) ? undefined : this.unseenOwnBuy(accountId, order));
       if (own) {
         this.sqlite.prepare(`UPDATE venue_order SET venue_order_id=?, hash_name=?, price_cents=?, quantity=?, filled=?, state='OPEN', confidence='proven',
@@ -582,7 +659,28 @@ export class OrderStore {
           .run(accountId, order.buyOrderId, order.hashName, order.buyOrderId, order.priceCents, order.quantity, filled, now, observationId, observationId);
       }
     }
-    this.db.touch(accountId, 'venue_order');
+    if (changed > 0) this.db.touch(accountId, 'venue_order', changed);
+    else this.db.saw(accountId, 'venue_order');
+  }
+
+  /**
+   * A complete market walk showed an order as the record states it: it names the walk (`last_seen_obs`), which a
+   * create's proof, a delist's and a confirmation's read as "the latest walk showed it" (`surfaces/market.ts`
+   * `reconcile`, `db/confirmations.ts`), and the listings page shows as `observedAt`. No revision moves.
+   */
+  sawOrder(accountId: string, orderId: string, observationId: number): void {
+    this.sqlite.prepare('UPDATE venue_order SET last_seen_obs=? WHERE account_id=? AND order_id=?').run(observationId, accountId, orderId);
+  }
+
+  /**
+   * Whether a complete market walk's read of a buy order the record already knows by Steam's id changes nothing it
+   * holds: its terms, its count, and an open order on the book. Never `last_seen_obs`. Public beside
+   * `steamListingUnchanged`.
+   */
+  steamBuyOrderUnchanged(existing: VenueOrderRow, order: MarketBuyOrder): boolean {
+    return existing.first_seen_obs !== null && existing.gone_obs === null && existing.state === 'OPEN' && existing.confidence === 'proven'
+      && existing.hash_name === order.hashName && existing.price_cents === order.priceCents && existing.quantity === order.quantity
+      && existing.filled === order.quantity - order.quantityRemaining && existing.ended_at === null && existing.end_reason === null && existing.end_evidence === null;
   }
 
   /** What `getbuyorderstatus` said about one order: its count so far, and whether Steam still holds it open. */

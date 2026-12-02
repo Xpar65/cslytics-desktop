@@ -52,6 +52,14 @@ export class CsfloatListingService {
     return this.walk(accountId);
   }
 
+  /**
+   * The store a complete stall walk writes through (`CsfloatStore.observeStall`). Isolated so a saboteur's store can
+   * restate every listing of every walk, or forget the walk that saw an unchanged one.
+   */
+  protected stallStore(): CsfloatStore {
+    return new CsfloatStore(this.context.database);
+  }
+
   async syncListing(accountId: AccountId, listingId: string): Promise<number> {
     const connection = this.store.connection(accountId,CSFLOAT_VENUE), startedAt = this.context.now();
     const ports = this.context.ports.csfloat;
@@ -168,7 +176,7 @@ export class CsfloatListingService {
       });
       // Only a complete walk may say what is on the book, and this one write is how it does: every
       // listing shown is stated and marked on the book, every listing not shown is marked gone.
-      new CsfloatStore(database).observeStall(accountId, id, listings);
+      this.stallStore().observeStall(accountId, id, listings);
       return id;
     });
     this.context.signals.emit({ kind: 'observed', accountId, surface: CSFLOAT_STALL_SURFACE, complete: true, observationId });

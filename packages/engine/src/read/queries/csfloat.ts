@@ -1,5 +1,6 @@
 import type { EngineDatabase } from '../../db/database.js';
-import { CsfloatStore, type CsfloatTradeRow, type StoredCsfloatTrade } from '../../db/csfloat.js';
+import { CSFLOAT_IN_BOOK_SQL, CsfloatStore, type CsfloatTradeRow, type StoredCsfloatTrade } from '../../db/csfloat.js';
+import { PAGE_READS, pageRevision } from './paging.js';
 import { HoldingsStore } from '../../db/holdings.js';
 import { AssetEvidenceStore } from '../../db/asset-evidence.js';
 import type { WorkStepRow } from '../../db/work.js';
@@ -19,13 +20,32 @@ export type CsfloatPage = { accountId: string; book: CsfloatBook; rows: CsfloatP
  * every CSFloat command (consolidation plan D2), named by the hop's kind, in the one work
  * alphabet, with the terms the hop was admitted with.
  */
-export function pageCsfloat(db: EngineDatabase, accountId: string, book: CsfloatBook, cursor?: string): CsfloatPage {
-  const snapshot = (db.raw().prepare('SELECT COALESCE(MAX(id),0) AS id FROM observation WHERE account_id=?').get(accountId) as { id: number }).id;
+/**
+ * What a `csfloat.page` cursor of a book is bound to: a value that moves when that book's rows change, and only then.
+ * The listings, sales and operations books are bound to the count of their own table
+ * (`PAGE_READS`); the inventory book to the last complete read of CSFloat's inventory, which rewrites every row of it.
+ * A cursor used to be bound to the account's newest observation of any surface, so a sales walk of 88 pages died on
+ * the next walk of anything (2026-11-20). The book is part of the value, and a cursor cut before this binding carried
+ * none, so it is refused as stale.
+ */
+function bookRevision(db: EngineDatabase, accountId: string, book: CsfloatBook): string {
+  if (book === 'inventory') return `inventory:${db.latestCompleteObservation(accountId, 'csfloat-inventory')?.id ?? 0}`;
+  return `${book}:${pageRevision(db, [accountId], PAGE_READS[`csfloat-${book}`])}`;
+}
+
+/** The books whose rows carry the venue's own word for their state, which `states` filters by. */
+const STATE_BOOKS: ReadonlySet<CsfloatBook> = new Set(['sales', 'listings']);
+
+export function pageCsfloat(db: EngineDatabase, accountId: string, book: CsfloatBook, cursor?: string, states?: readonly string[]): CsfloatPage {
+  // A filter a book cannot apply is refused, never ignored: an unfiltered answer to a filtered question reads as filtered.
+  if (states !== undefined && !STATE_BOOKS.has(book)) throw new Error('states filters the sales and listings books only');
+  const only = states === undefined ? null : JSON.stringify([...new Set(states)].sort());
+  const revision = bookRevision(db, accountId, book);
   let after = '';
   if (cursor) {
     try {
-      const decoded = JSON.parse(Buffer.from(cursor,'base64url').toString('utf8')) as { accountId: string; book: string; snapshot: number; after: string };
-      if (decoded.accountId !== accountId || decoded.book !== book || decoded.snapshot !== snapshot || typeof decoded.after !== 'string') throw new Error('stale');
+      const decoded = JSON.parse(Buffer.from(cursor,'base64url').toString('utf8')) as { accountId: string; book: string; revision?: unknown; states?: unknown; after: string };
+      if (decoded.accountId !== accountId || decoded.book !== book || decoded.revision !== revision || (decoded.states ?? null) !== only || typeof decoded.after !== 'string') throw new Error('stale');
       after = decoded.after;
     } catch { return { accountId,book,rows: [],nextCursor: null,stalePage: true }; }
   }
@@ -35,14 +55,22 @@ export function pageCsfloat(db: EngineDatabase, accountId: string, book: Csfloat
     ? db.raw().prepare(`SELECT s.* FROM work_step s JOIN command c ON c.id=s.command_id WHERE s.account_id=? AND c.kind LIKE 'CSFLOAT_%' AND s.id>? ORDER BY s.id LIMIT 101`)
       .all(accountId,after) as Record<string,unknown>[]
     : book === 'listings'
-      // Every advertisement the record holds, in any state: the listings book is the venue's word for each.
+      // Every advertisement the record holds, in any state, or in the venue's words asked for: the listings book is the venue's
+      // word for each. Asked for, `listed` means on the book now, as the engine reads it everywhere (`CSFLOAT_IN_BOOK_SQL`): a
+      // listing the last complete stall walk no longer shows keeps the word until a read explains its going, and is listed
+      // in no sense a caller acting on it means. Every other word is the venue's last word for the listing.
       ? db.raw().prepare(`SELECT v.venue_order_id AS listing_id, v.local_id, v.asset_id, v.price_cents, x.state_word AS state, x.item_json, x.type, x.observation_id
           FROM venue_order v JOIN csfloat_order x ON x.account_id=v.account_id AND x.order_id=v.order_id
-          WHERE v.account_id=? AND v.venue='csfloat' AND v.side='SELL' AND v.venue_order_id>? ORDER BY v.venue_order_id LIMIT 101`).all(accountId,after) as Record<string,unknown>[]
+          WHERE v.account_id=? AND v.venue='csfloat' AND v.side='SELL' AND v.venue_order_id>?${only === null ? '' : ` AND x.state_word IN (SELECT value FROM json_each(?)) AND (x.state_word<>'listed' OR (${CSFLOAT_IN_BOOK_SQL}))`}
+          ORDER BY v.venue_order_id LIMIT 101`).all(accountId,after,...(only === null ? [] : [only])) as Record<string,unknown>[]
       : book === 'inventory'
         // The venue's word on every asset it holds for this account, from its last complete read (D11).
         ? db.raw().prepare(`SELECT asset_id, detail_json AS item_json, last_seen_obs AS observation_id FROM asset_evidence WHERE account_id=? AND source='csfloat' AND asset_id>? ORDER BY asset_id LIMIT 101`).all(accountId,after) as Record<string,unknown>[]
-        : db.raw().prepare(`SELECT * FROM ${table} WHERE account_id=? AND ${key}>? ORDER BY ${key} LIMIT 101`).all(accountId,after) as Record<string,unknown>[];
+        : only === null
+          ? db.raw().prepare(`SELECT * FROM ${table} WHERE account_id=? AND ${key}>? ORDER BY ${key} LIMIT 101`).all(accountId,after) as Record<string,unknown>[]
+          // The open sales alone (`queued`, `pending`): a page of the trade's own key, the words read beside it, so a
+          // host that delivers reads the hundred sales it can act on and not the eight thousand it never will again.
+          : db.statement(SALES_IN_STATES_SQL).all(accountId,after,only) as Record<string,unknown>[];
   const store = new CsfloatStore(db);
   const rows = raw.slice(0,100).map(row => {
     const observationId = typeof row['observation_id'] === 'number' ? row['observation_id'] : null;
@@ -66,8 +94,12 @@ export function pageCsfloat(db: EngineDatabase, accountId: string, book: Csfloat
       priceCents: typeof row['price_cents'] === 'number' ? row['price_cents'] : null,observedAt,deadlineAt: null,offerId: null,
       tradable: item.tradable === 1 && localId !== null,reason: localId === null ? 'Item identity unresolved' : null,ending: null };
   });
-  return { accountId,book,rows,stalePage: false,nextCursor: raw.length > 100 ? Buffer.from(JSON.stringify({accountId,book,snapshot,after:raw[99]![key]})).toString('base64url') : null };
+  return { accountId,book,rows,stalePage: false,nextCursor: raw.length > 100
+    ? Buffer.from(JSON.stringify({ accountId, book, revision, ...(only === null ? {} : { states: only }), after: raw[99]![key] })).toString('base64url') : null };
 }
+
+/** One page of the sales book in some of the venue's words. Registered in `tests/unit/query-plans.registry.ts`, word for word. */
+const SALES_IN_STATES_SQL = 'SELECT * FROM csfloat_trade WHERE account_id=? AND trade_id>? AND state_word IN (SELECT value FROM json_each(?)) ORDER BY trade_id LIMIT 101';
 
 export function csfloatOverview(db: EngineDatabase, accountId: string) {
   const store = new CsfloatStore(db);

@@ -41,16 +41,21 @@ export const currencySettingsSchema = z.object({
 }).strict();
 /** The duplicate-protection switch (consolidation plan D13): a preference of this desktop, passed to the engine, which persists nothing. */
 export const csfloatSettingsSchema = z.object({ protection: z.boolean() }).strict();
+/** An engine host's address: http or https, a host and a port, nothing after them. */
+const hostUrlSchema = z.string().url().max(512).regex(/^https?:\/\//i, 'An engine host URL starts with http:// or https://');
+/** A host this desktop knows by its address and what the window calls it. */
+export const savedHostSchema = z.object({ url: hostUrlSchema, label: z.string().max(64) }).strict();
+export type SavedHost = z.infer<typeof savedHostSchema>;
 /**
  * Which engine this desktop drives (remote engine host plan D1, D2): the Engine Runtime it forks
  * beside itself, or a host on another machine that answers the same commands over `POST /command`
  * and the `/events` stream. The token that host wants lives in the OS vault under
- * `engine-host:<url>`, never in this file; `label` is what the window calls the host.
+ * `engine-host:<url>`, never in this file; `label` is what the window calls the host. Back on the
+ * local engine, `saved` keeps the host it last drove, so Settings can connect to it again without
+ * the address or the token being typed twice; Delete forgets both.
  */
-/** An engine host's address: http or https, a host and a port, nothing after them. */
-const hostUrlSchema = z.string().url().max(512).regex(/^https?:\/\//i, 'An engine host URL starts with http:// or https://');
 export const engineConnectionSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('local') }).strict(),
+  z.object({ kind: z.literal('local'), saved: savedHostSchema.optional() }).strict(),
   z.object({ kind: z.literal('remote'), url: hostUrlSchema, label: z.string().max(64) }).strict()
 ]);
 export type EngineConnection = z.infer<typeof engineConnectionSchema>;
@@ -124,10 +129,10 @@ export type EngineHostState = 'connecting' | 'connected' | 'unreachable' | 'refu
 /**
  * Which engine this desktop is driving right now, answered by main to `engine.status`. A remote
  * answer carries the host's state, its build when `/health` named one, and the accounts it holds;
- * never the token.
+ * a local one, the host kept to connect to again. Never the token.
  */
 export type EngineStatus =
-  | { kind: 'local'; desktopVersion: string }
+  | { kind: 'local'; desktopVersion: string; saved: SavedHost | null }
   | {
     kind: 'remote';
     desktopVersion: string;
@@ -259,21 +264,28 @@ export const engineCommandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('market.status') }).strict(),
   // The newest FX snapshot main holds, for the read-only conversion hint beside a typed price.
   z.object({ type: z.literal('market.fx') }).strict(),
-  z.object({ type: z.literal('portfolio.history'), accountIds: z.array(z.string().min(1)).min(1).max(32) }).strict(),
+  // What the accounts were worth over a range, by the hour for seven days and by the day beyond
+  // (valuation history plan D11): main's own record in `market.sqlite`, answered as the series.
+  z.object({ type: z.literal('portfolio.history'), accountIds: z.array(z.string().min(1)).min(1).max(32), range: z.enum(['7d', '30d', '90d', '1y', 'all']) }).strict(),
   z.object({ type: z.literal('item.page'), name: z.string().min(1).max(200), accountIds: z.array(z.string().min(1)).min(1).max(32) }).strict(),
   z.object({ type: z.literal('item.watch'), name: z.string().min(1).max(200), accountId: z.string().min(1).optional() }).strict(),
   // The Items page: the series and the curve on their own, because either may wait on the network
   // and the book must not wait with them; and the market names one item is sold under.
   z.object({ type: z.literal('item.history'), name: z.string().min(1).max(200) }).strict(),
   z.object({ type: z.literal('item.curve'), name: z.string().min(1).max(200), venue: z.enum(['steam', 'csfloat']).optional() }).strict(),
+  // The Items page with CSFloat chosen: its book (cheapest listings, plain buy orders) or its daily
+  // sales, read with the named account's own key through the runtime, and kept by main for a while.
+  z.object({ type: z.literal('item.csfloat'), name: z.string().min(1).max(200), accountId: z.string().min(1), part: z.enum(['book', 'sales']) }).strict(),
   z.object({ type: z.literal('item.variants'), name: z.string().min(1).max(200), accountIds: z.array(z.string().min(1)).min(1).max(32) }).strict(),
   // Which engine this desktop drives (remote engine host plan). Answered by main: the connection is a
   // setting, the token goes to the vault and is never answered back, and `connect` or `disconnect`
   // swaps the engine side under the window, which then reloads. An empty token on `connect` reuses
-  // the one the vault holds for that URL.
+  // the one the vault holds for that URL. `forget` deletes the saved host and its token, and only
+  // while the local engine is the one driven.
   z.object({ type: z.literal('engine.status') }).strict(),
   z.object({ type: z.literal('engine.connect'), url: hostUrlSchema, label: z.string().max(64), token: z.string().max(512) }).strict(),
   z.object({ type: z.literal('engine.disconnect') }).strict(),
+  z.object({ type: z.literal('engine.forget') }).strict(),
   // The pages a connected host serves, and the one the window wants shown in a view over its
   // content area at these bounds (plan D12). A local engine has no pages.
   z.object({ type: z.literal('engine.pages') }).strict(),

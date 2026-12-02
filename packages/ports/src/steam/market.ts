@@ -91,6 +91,10 @@ export type BuyOrderRequest = {
   appId: 730;
   marketHashName: string;
   priceTotalCents: number;
+  /**
+   * Sent as `tradefee_tax` exactly as given. No tax rate is read for it: the fee-tax route only
+   * ever answered a rate of 0, and answered HTTP 404 on 2026-12-01.
+   */
   tradeFeeTax: number;
   quantity: number;
   billing: BillingAddress;
@@ -115,7 +119,6 @@ export type BuyOrderStatus = {
   quantityRemaining: number;
 };
 
-export type TaxRate = { addTax: boolean; rate: number };
 /**
  * `marketMinimumCents` is Steam's `wallet_market_minimum` for this wallet, in whole cents, when the
  * read learned it: the least fee and the least price a listing pays its seller (`fees.ts`). A read
@@ -300,7 +303,6 @@ export interface SteamMarketPort {
   createBuyOrder(accountId: AccountId, request: BuyOrderRequest): Promise<MutationOutcome>;
   cancelBuyOrder(accountId: AccountId, buyOrderId: BuyOrderId): Promise<MutationOutcome>;
   getBuyOrderStatus(accountId: AccountId, buyOrderId: BuyOrderId): Promise<BuyOrderStatus>;
-  getTradeFeeTaxRate(accountId: AccountId, billing: BillingAddress): Promise<TaxRate>;
   getWallet(accountId: AccountId): Promise<Wallet>;
   /**
    * The account's own read of a name's order book, or `null` when Steam has no market for the

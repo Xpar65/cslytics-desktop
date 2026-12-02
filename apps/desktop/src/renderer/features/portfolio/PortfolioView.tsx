@@ -8,8 +8,10 @@ import { plural } from '../../lib/labels.js';
 import { Avatar } from '../../components/Avatar.js';
 import { Tip } from '../../components/Tip.js';
 import { VenueMark } from '../../components/VenueMark.js';
+import { Icon, type IconName } from '../../components/Icon.js';
+import { MARKETPLACES, type VenueId } from '../../lib/marketplaces.js';
 import { Panel, PanelHeader, Skeleton } from '../../components/ui.jsx';
-import { Beside, FigureCard } from './FigureCard.js';
+import { Beside, type CardLine } from './FigureCard.js';
 import { MoneyFigures, shown, type Shown } from './money-figures.js';
 
 /**
@@ -44,6 +46,10 @@ export function PortfolioView({
   const steamHome: CurrencyRef = steamCodes.length === 1 ? steamCodes[0] : valuation?.base ?? null;
   const show = (key: ObservedKey, home: CurrencyRef): Shown | null => (valuation ? shown(quantity(valuation, key), home) : null);
   const steamAt = oldest(holdings.map((row) => row.wallet?.observedAt ?? null));
+  // CSFloat's book is known for a scope where a key was ever read or a walk left rows behind; with
+  // neither, its figures are not zero but unread, and the card says which.
+  const csfloatKnown = totals.csfloat.accounts > 0 || (totals.counts.csfloatListingsActive ?? 0) > 0 || totals.counts.csfloatBuyOrdersActive > 0;
+  const csfloatUnknown = holdings.length === 1 ? 'No CSFloat key connected' : 'No account has a CSFloat key connected';
 
   if (holdings.length === 0) return <></>;
 
@@ -92,32 +98,49 @@ export function PortfolioView({
           />
         </div>
 
-        <div className="metrics value-cards market-cards">
-          <FigureCard
-            index={0}
+        <div className="market-cards">
+          <MarketsCard
             icon="tag"
             hue="listed"
             title="Listed"
             testId="portfolio-listed"
-            tip="What you receive when these sell; the buyer pays Steam's fee on top. The items are still counted in inventory, so this is never added to the total."
-            value={show('listings', steamHome)}
-            // Live and on hold apart only when Steam is holding some: otherwise the one line would repeat the figure.
-            lines={valuation && totals.counts.listingsOnHold > 0 ? [
-              { label: `Live · ${totals.counts.listingsActive}`, value: shown(quantity(valuation, 'listed'), steamHome) },
-              { label: `On hold · ${totals.counts.listingsOnHold}`, value: shown(quantity(valuation, 'onHold'), steamHome), tip: 'Listings Steam is holding before they go live.' }
-            ] : [{ label: 'Listings', value: totals.counts.listingsActive.toLocaleString() }]}
+            tip="Each marketplace apart: on Steam, what you receive when these sell, with Steam's fee on top of it for the buyer; on CSFloat, the price your listings ask, before CSFloat's fee. The items are still counted in inventory, so neither is added to the total."
+            venues={[
+              {
+                venue: 'steam',
+                count: plural(totals.counts.listingsActive + totals.counts.listingsOnHold, 'listing'),
+                basis: 'You receive',
+                value: show('listings', steamHome),
+                // Live and on hold apart only when Steam is holding some: otherwise the one line would repeat the figure.
+                lines: valuation && totals.counts.listingsOnHold > 0 ? [
+                  { label: `Live · ${totals.counts.listingsActive}`, value: shown(quantity(valuation, 'listed'), steamHome) },
+                  { label: `On hold · ${totals.counts.listingsOnHold}`, value: shown(quantity(valuation, 'onHold'), steamHome), tip: 'Listings Steam is holding before they go live.' }
+                ] : []
+              },
+              {
+                venue: 'csfloat',
+                count: plural(totals.counts.csfloatListingsActive ?? 0, 'listing'),
+                basis: 'Asking',
+                value: show('csfloatListings', CSFLOAT_CURRENCY),
+                unknown: csfloatKnown ? undefined : csfloatUnknown
+              }
+            ]}
           />
-          <FigureCard
-            index={1}
+          <MarketsCard
             icon="shopping-cart"
             hue="wallet"
             title="Buy orders"
             testId="portfolio-buy-orders"
-            tip="What open Steam buy orders would spend. Steam keeps it inside the wallet balance, so it is never added to anything."
-            value={show('buyOrders', steamHome)}
-            lines={[
-              { label: 'Steam', value: plural(totals.counts.buyOrdersActive, 'order') },
-              ...(totals.counts.csfloatBuyOrdersActive > 0 ? [{ label: 'CSFloat', value: plural(totals.counts.csfloatBuyOrdersActive, 'order') }] : [])
+            tip="What open buy orders would still spend, each marketplace apart. Steam keeps its orders inside the wallet balance, so neither is added to anything."
+            venues={[
+              { venue: 'steam', count: plural(totals.counts.buyOrdersActive, 'order'), basis: 'Would spend', value: show('buyOrders', steamHome) },
+              {
+                venue: 'csfloat',
+                count: plural(totals.counts.csfloatBuyOrdersActive, 'order'),
+                basis: 'Would spend',
+                value: show('csfloatBuyOrders', CSFLOAT_CURRENCY),
+                unknown: csfloatKnown ? undefined : csfloatUnknown
+              }
             ]}
           />
         </div>
@@ -191,6 +214,79 @@ function WalletCard({ venue, title, testId, available, pending, share: split, ag
     </article>
   );
 }
+
+/** One marketplace's part of a markets card. */
+type VenuePart = {
+  venue: VenueId;
+  /** How many: "3 listings", "1 order". */
+  count: string;
+  /** What the figure is on this venue: what you receive, what the listings ask, what the orders would spend. */
+  basis: string;
+  /** `null` while the valuation is on its way. */
+  value: Shown | null;
+  lines?: readonly CardLine[] | undefined;
+  /** Set when nothing on this venue has ever been read for the scope: said, never printed as zero. */
+  unknown?: string | undefined;
+};
+
+/**
+ * Money on the market, each marketplace apart: its mark, how many, the figure in the venue's own
+ * currency and what that figure is. The parts are never added together, because they are different
+ * money: a Steam listing's figure is what the seller receives, a CSFloat listing's is what the buyer
+ * pays, and each is in its venue's currency.
+ */
+function MarketsCard({ icon, hue, title, testId, tip, venues }: {
+  icon: IconName;
+  hue: 'wallet' | 'listed';
+  title: string;
+  testId: string;
+  tip: string;
+  venues: readonly VenuePart[];
+}): React.JSX.Element {
+  return (
+    <article className="markets-card enter" data-testid={testId} data-hue={hue}>
+      <div className="wallet-head">
+        <span className="metric-icon"><Icon name={icon} size={15} /></span>
+        <span className="wallet-title">{title}</span>
+        <Tip content={tip} label={`About ${title.toLowerCase()}`} />
+      </div>
+      <div className="markets-split">
+        {venues.map((part) => (
+          <section key={part.venue} className="markets-venue" data-venue={part.venue} data-testid={`${testId}-${part.venue}`} data-known={part.unknown === undefined}>
+            <div className="markets-venue-head">
+              <VenueMark venue={part.venue} size={14} decorative />
+              <span className="markets-venue-name">{VENUE_NAME[part.venue]}</span>
+              {part.unknown === undefined ? <span className="markets-venue-count">{part.count}</span> : null}
+            </div>
+            {part.unknown !== undefined ? (
+              <div className="wallet-unknown">{part.unknown}</div>
+            ) : (
+              <>
+                <div className="wallet-figure-label">{part.basis}</div>
+                {part.value === null
+                  ? <Skeleton width={120} height={22} />
+                  : <div className="metric-value num" data-count={part.value.figures.length}><MoneyFigures figures={part.value.figures} /></div>}
+                {part.value ? <Beside value={part.value} /> : null}
+                {part.lines && part.lines.length > 0 ? (
+                  <dl className="value-lines">
+                    {part.lines.map((line, at) => (
+                      <div key={line.key ?? (typeof line.label === 'string' ? line.label : at)}>
+                        <dt>{line.tip ? <Tip content={line.tip}>{line.label}</Tip> : line.label}</dt>
+                        <dd className="num">{typeof line.value === 'string' ? line.value : <MoneyFigures figures={line.value.figures} inline />}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                ) : null}
+              </>
+            )}
+          </section>
+        ))}
+      </div>
+    </article>
+  );
+}
+
+const VENUE_NAME = Object.fromEntries(MARKETPLACES.map((market) => [market.id, market.label])) as Readonly<Record<VenueId, string>>;
 
 /**
  * Per account: what it holds in the base, then each wallet in its own currency, its listings and

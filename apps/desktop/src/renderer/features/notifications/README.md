@@ -65,7 +65,9 @@ producers/*.ts  ──raise / assert / resolve──▶  NotificationProvider.ts
   is the one that reads facts the engine wrote as `event` rows (a sale Steam reversed, a buy order
   filled) through `facts.since` and the watermark main keeps per account in
   `notifications-state.json` (plan §7.2): each is raised once per profile and never again after a
-  relaunch, and a profile never looked at takes what the record already holds as history.
+  relaunch, and a profile never looked at takes what the record already holds as history. A reversal
+  Steam made more than two weeks ago is history as well (`isNews`): the trade history's backfill
+  reads a long log for the first time and meets reversals from years ago.
 - `../../lib/sections.ts` — the page ids a `Route` may name, so a kind can say "Open Settings"
   without importing the shell.
 
