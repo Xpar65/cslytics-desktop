@@ -13,7 +13,7 @@
  */
 import { ACTION_STATES, COMMAND_AUTHORITIES, COMMAND_MEMBER_STATES, COMMAND_STATES, EVIDENCE_SOURCES, EXECUTED_TRADE_STATUSES, ORDER_CONFIDENCES, ORDER_SIDES, ORDER_STATES, ORDER_VENUES, RESERVATION_STATES, STEAM_LISTING_BUCKETS, STORAGE_UNIT_STATES, STORE_SHEET_PARSE_STATES, TRADE_OFFER_STATUSES, TRADE_STATUS_EVENT_STATUSES, VENUE_CONNECTION_STATUSES, WORK_STEP_KINDS, WORK_STEP_STATES, sqlList } from './alphabets.js';
 
-export const SCHEMA_VERSION = 36;
+export const SCHEMA_VERSION = 37;
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_migration (
@@ -488,9 +488,13 @@ CREATE TABLE IF NOT EXISTS store_line (
 ) STRICT;
 
 
--- One row per myhistory event, deduplicated by Steam's event id, with what a read asks of it and
--- no body (consolidation plan D15): the money an event named is the ledger row keyed by the
--- event, and the name is what the venue called the item when its body said, else the order's.
+-- One row per market-history event, held under the key the history read can name
+-- (historyEventKey: the listing and type, and the millisecond for a listing of several units),
+-- with what a read asks of it and no body (consolidation plan D15): the money an event named is the
+-- ledger row keyed by the event, and the name is what the venue called the item when its body said,
+-- else the order's. route_event_id is the id the retired route named a row by, kept on the rows
+-- migration 37 re-keyed and null on every row written since; purchase_id is likewise only ever
+-- set on a row from before it.
 CREATE TABLE IF NOT EXISTS market_history (
   account_id TEXT NOT NULL REFERENCES account(id),
   event_id TEXT NOT NULL,
@@ -500,6 +504,7 @@ CREATE TABLE IF NOT EXISTS market_history (
   occurred_at TEXT NOT NULL,
   observation_id INTEGER NOT NULL REFERENCES observation(id),
   hash_name TEXT,
+  route_event_id TEXT,
   PRIMARY KEY(account_id, event_id)
 );
 CREATE INDEX IF NOT EXISTS market_history_page ON market_history(account_id, occurred_at, event_id);

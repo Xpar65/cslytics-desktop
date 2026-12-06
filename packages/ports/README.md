@@ -12,7 +12,7 @@ The vocabulary every other package speaks. **No dependencies, ever** — `check:
   repository rule 1 expressed in the type system.
 - One interface per external surface: `SteamAuthPort`, `SteamGcPort`, `SteamMarketPort`, `SteamInGameStorePort`, plus
   `ClockPort` so nothing reads wall time directly.
-- The raw shapes Steam actually returns (`RawEconItem`, `MyListingsPage`, `MyHistoryPage`,
+- The raw shapes Steam actually returns (`RawEconItem`, `MyListingsPage`, `MyHistoryActionsPage`,
   `Wallet`, `TerminalRead`), with raw venue codes left uninterpreted — interpretation is the
   engine's job. A terminal's final-offer sentinel stays the raw `4294967291` for the same reason.
 - Pure logic every side must compute the same way and nobody may own: marketplace fees

@@ -471,8 +471,8 @@ export const runtimeCommandSchema = z.discriminatedUnion('type', [
   // Steam's per-order counter for every open buy order of one account: what filled since the book
   // last showed it. Answers the buy-order book as it stands after the poll.
   z.object({ type: z.literal('buyOrders.syncStatuses'), accountId: z.string().min(1) }).strict(),
-  // Every buy order Steam shows open across the named accounts, whole: `mylistings` returns an
-  // account's orders on one page, so the book is small and bounded rather than paged.
+  // Every buy order Steam shows open across the named accounts, whole: the market walk reads an
+  // account's orders whole on its first page, so the book is small and bounded rather than paged.
   // `endedSince` (an instant) adds the orders that ended at or after it, with their state and when:
   // how a caller that missed a walk learns how its orders ended. They commit nothing.
   z.object({ type: z.literal('buyOrders.read'), accountIds: accountScope, filter: buyOrderFilterSchema.optional(), endedSince: z.string().datetime().optional() }).strict(),

@@ -70,11 +70,11 @@ export type HistoryTimesPageRequest = { accountIds: readonly string[]; pageSize?
 /**
  * One sale or purchase as `QueryMyHistory` reported it (listing times plan D3, D4).
  *
- * `sourceKey` is `<listingId>:<eventType>`, the identity both history routes can name
- * (`marketHistoryEventKey` in `@cslytics/ports`, which the statement below spells in SQL). `listedAt` is
+ * `sourceKey` is `<listingId>:<eventType>`, the key the history walk holds the event of a one-unit
+ * listing under (`historyEventKey` in `@cslytics/ports`, which the statement below spells in SQL). `listedAt` is
  * when the listing went live, null when Steam gave none. `amountCents` is what the route named,
  * paid (amount and Steam's fee) on a purchase and received on a sale, in `currency`, the wallet's
- * code; it is evidence, not the ledger's figure. `historyTime` is the old route's word on the same
+ * code; it is evidence, not the ledger's figure. `historyTime` is the history walk's word on the same
  * listing and type as the record holds it now: `agrees` to the millisecond, `differs`, or `absent`
  * while the history walk has not read it. `quarantined` is 1 when the two routes disagree or this
  * route said two things, and a consumer then treats the row as proof of nothing; the `conflict*`

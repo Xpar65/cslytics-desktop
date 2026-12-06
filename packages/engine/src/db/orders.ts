@@ -555,6 +555,17 @@ export class OrderStore {
       .get(accountId) as { n: number }).n;
   }
 
+  /**
+   * The dearest unit price of a Steam buy order standing on the account, ours or anyone else's
+   * (every order a walk showed that nothing has ended, and every create of ours still in flight),
+   * above `aboveCents` and at most `atMostCents`, with units left to buy; null when there is none.
+   */
+  dearestStandingSteamBuyUnitCents(accountId: string, aboveCents: number, atMostCents: number): number | null {
+    return (this.sqlite.prepare(`SELECT MAX(price_cents) AS unit FROM venue_order WHERE account_id=? AND venue='steam' AND side='BUY' AND state NOT LIKE 'ENDED_%'
+      AND price_cents > ? AND price_cents <= ? AND quantity - COALESCE(filled, 0) > 0`)
+      .get(accountId, aboveCents, atMostCents) as { unit: number | null }).unit;
+  }
+
   /** The Steam buy orders still open: shown by a walk and not ended by a walk or a status read. */
   openSteamBuyOrders(accountId: string): VenueOrderRow[] {
     return this.sqlite.prepare(`SELECT * FROM venue_order WHERE account_id=? AND venue='steam' AND side='BUY' AND first_seen_obs IS NOT NULL

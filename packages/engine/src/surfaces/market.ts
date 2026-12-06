@@ -1,4 +1,4 @@
-import { buyerPaysFor, listingPriceChangeAnswer, listingPriceInEffect, type AccountId, type BuyOrderStatus, type MarketBuyOrder, type MarketListing, type MutationOutcome } from '@cslytics/ports';
+import { buyerPaysFor, listingPriceChangeAnswer, listingPriceInEffect, type AccountId, type BuyOrderStatus, type MarketBuyOrder, type MarketListing, type MutationOutcome, type MyListingsPage } from '@cslytics/ports';
 import { INTERRUPTED_BEFORE_OUTCOME, type ActionRow, type ObservationRow } from '../db/database.js';
 import { type EngineContext, executeMutation } from '../kernel/context.js';
 import { errorMessage, required } from '../kernel/support.js';
@@ -62,15 +62,20 @@ export class MarketService {
   constructor(protected readonly context: EngineContext, readonly orders = new OrderService(context)) {}
 
   /**
-   * Walks every page of `mylistings`.
+   * Walks every page of the account's book (`SteamMarketPort.getMyListingsPage`), advancing by the
+   * active listings each page carried, until their count is reached.
    *
-   * Absence is concluded only from a clean, fully-walked result (CLAUDE.md rule 5). Two
+   * Absence is concluded only from a clean, fully-walked result (CLAUDE.md rule 5). Three
    * guards matter beyond the obvious loop:
    *
    * - `page.start !== start` means the server ignored our offset; the walk is not ours to trust.
-   * - a successful `total_count: 0` against a book we have seen before is treated as an error
+   * - a page the port refuses, or one past the end of a book that shrank mid-walk, throws, and the
+   *   walk is incomplete: it is asked again, never filled in.
+   * - a successful empty book against a book we have seen before is treated as an error
    *   unless every listing it would end is accounted for (`emptyIsCorroborated`). A stale
    *   session returns exactly that shape, and believing it would delist a real portfolio.
+   *
+   * The hold and confirmation buckets and the standing buy orders are the page at start 0's.
    */
   async sync(accountId: AccountId, pageSize = 500): Promise<MarketSyncResult> {
     const { database } = this.context;
@@ -78,7 +83,7 @@ export class MarketService {
     const listings: MarketListing[] = [];
     const holds: MarketListing[] = [];
     const confirmations: MarketListing[] = [];
-    let buyOrders: MarketBuyOrder[] = [];
+    const walked: MyListingsPage[] = [];
     let start = 0;
     let pagesWalked = 0;
     let totalExpected: number | null = null;
@@ -94,9 +99,10 @@ export class MarketService {
         listings.push(...page.listings);
         mergeListings(holds, page.listingsOnHold);
         mergeListings(confirmations, page.listingsToConfirm);
-        buyOrders = page.buyOrders;
-        // total_count covers listings[] only. Confirm/hold buckets are extra and may be
-        // nonempty while total_count is 0 (live 2026-09-09, mylistings-confirm-bucket-live).
+        walked.push(page);
+        // The total covers the active listings only. Confirm/hold buckets are extra and may be
+        // nonempty while it is 0 (captured 2026-09-09 on the retired route and 2026-11-23 on
+        // QueryMyListings; cslytics-app-docs/steam/market-listings.md).
         if (start + page.listings.length >= page.totalCount) break;
         if (page.listings.length === 0) throw new Error('empty-page-before-total');
         start += page.listings.length;
@@ -104,6 +110,7 @@ export class MarketService {
     } catch (caught) {
       error = errorMessage(caught);
     }
+    const buyOrders = this.bookOrders(walked);
 
     const previousOpen = new OrderStore(database).openSteamListings(accountId);
     const bucketsEmpty = listings.length === 0 && holds.length === 0 && confirmations.length === 0;
@@ -168,6 +175,17 @@ export class MarketService {
       }
     }
     return statuses;
+  }
+
+  /**
+   * The account's standing buy orders as a walk read them: whole, from the page at start 0, the one
+   * page that carries them (`SteamMarketPort.getMyListingsPage`). A later page carries none, so the
+   * last page of a walk of more than one page has an empty order book, and every order taken from
+   * it would look gone from Steam (OBS-02). Isolated so a saboteur can take the last page's.
+   */
+  protected bookOrders(pages: readonly MyListingsPage[]): MarketBuyOrder[] {
+    const first = pages[0];
+    return first?.start === 0 ? first.buyOrders : [];
   }
 
   /**

@@ -8,7 +8,7 @@ import { WorkStore, isSettled, type WorkStepRow } from '../db/work.js';
 import { executeMutation, type EngineContext } from '../kernel/context.js';
 import { postAttempt, surfaceEvidence, type SurfaceRef } from '../kernel/evidence.js';
 import { errorMessage } from '../kernel/support.js';
-import { requireFreshMoneyEvidence, walletAvailability } from '../policy/wallet-admission.js';
+import { requireFreshMoneyEvidence, strandedOrderUnitCents, walletSpendable } from '../policy/wallet-admission.js';
 import { LedgerStore } from '../db/ledger.js';
 
 /**
@@ -157,8 +157,7 @@ export class InGameStoreService {
       if (!database.account(request.accountId)) throw new Error(`Unknown account ${request.accountId}`);
       const { sheet, total } = this.validateLines(request);
       requireFreshMoneyEvidence(this.context, request.accountId, 'Store purchase admission');
-      const available = this.availableCents(request.accountId, sheet.currency);
-      if (available < total) throw new Error(`Insufficient unreserved wallet balance: ${available}`);
+      this.admitSpend(request.accountId, sheet.currency, total, 0);
       const gc = this.context.ports.gc.connectionStatus(request.accountId);
       if (gc.state !== 'CONNECTED') throw new Error(gc.detail ?? 'The CS2 Game Coordinator is not connected for this account');
 
@@ -179,9 +178,33 @@ export class InGameStoreService {
     });
   }
 
-  /** What this wallet can still commit, in its own currency: balance less our reservations and others' orders. */
-  protected availableCents(accountId: AccountId, currency: number): number {
-    return walletAvailability(this.context.database, accountId, currency).availableCents;
+  /**
+   * What this wallet can pay from its balance now, in its own currency: the balance less what our
+   * purchases not yet settled are taking from it. Standing buy orders spend nothing until a
+   * listing reaches one, so their totals are not taken off (STORE-02, `walletSpendable`).
+   */
+  protected spendableCents(accountId: AccountId, currency: number): number {
+    return walletSpendable(this.context.database, accountId, currency).spendableCents;
+  }
+
+  /** The dearest standing buy order unit a wallet holding `nowCents` pays and one holding `afterCents` would not, or null (STORE-02). */
+  protected strandedUnitCents(accountId: AccountId, nowCents: number, afterCents: number): number | null {
+    return strandedOrderUnitCents(this.context.database, accountId, nowCents, afterCents);
+  }
+
+  /**
+   * Refuses a spend of `totalCents` the wallet cannot pay now, or one that would leave it unable to
+   * pay a standing buy order it pays now (STORE-02). `ownCents` is this purchase's own reservation
+   * when it is already among those taken off, so it never counts against itself.
+   */
+  private admitSpend(accountId: AccountId, currency: number, totalCents: number, ownCents: number): void {
+    const nowCents = this.spendableCents(accountId, currency) + ownCents;
+    if (nowCents < totalCents) throw new Error(`Insufficient unreserved wallet balance: ${nowCents}`);
+    const afterCents = nowCents - totalCents;
+    const stranded = this.strandedUnitCents(accountId, nowCents, afterCents);
+    if (stranded !== null) {
+      throw new Error(`The purchase would leave ${afterCents} in the wallet, under a standing buy order of ${stranded} a unit that it pays now`);
+    }
   }
 
   /**
@@ -341,9 +364,8 @@ export class InGameStoreService {
       const current = entry ? entry.sale_price_cents ?? entry.price_cents : undefined;
       if (current !== line.unit_price_cents) throw new Error(`Store price for ${line.entry_key} changed; submit the purchase again`);
     }
-    // This purchase's own reservation is already inside the reserved total; it must not count against itself.
-    const available = this.availableCents(purchase.account_id, purchase.currency) + purchase.requested_total_cents;
-    if (available < purchase.requested_total_cents) throw new Error(`Insufficient unreserved wallet balance: ${available}`);
+    // This purchase's own reservation is already among those taken off; it must not count against itself.
+    this.admitSpend(purchase.account_id, purchase.currency, purchase.requested_total_cents, purchase.requested_total_cents);
   }
 
   /**

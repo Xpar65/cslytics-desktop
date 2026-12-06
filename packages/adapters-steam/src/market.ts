@@ -12,7 +12,6 @@ import type {
   MutationOutcome,
   MyHistoryActionsPage,
   MyListingsPage,
-  MyHistoryPage,
   SteamAuthPort,
   SteamMarketPort,
   Wallet
@@ -46,46 +45,19 @@ export class SteamMarketAdapter implements SteamMarketPort {
   /** What each account's wallet last stated as its market minimum (`null`: asked, none learned), and when it was asked. */
   private readonly marketMinimums = new Map<string, { currency: number; cents: number | null; askedAt: number }>();
 
-  async getMyHistoryPage(accountId: AccountId, start: number, count: number): Promise<MyHistoryPage> {
-    const response = await this.request(accountId, `${MARKET_BASE}/myhistory/render/?norender=1&start=${start}&count=${count}`, {
-      headers: { Accept: '*/*', Referer: `${MARKET_BASE}/` }
-    });
-    const raw = await parseJson(response);
-    if (!response.ok || (raw?.success !== true && raw?.success !== 1) || !Array.isArray(raw.events)
-      || !Number.isSafeInteger(raw.total_count) || raw.total_count < 0) throw new Error(`myhistory failed or malformed: HTTP ${response.status}`);
-    return {
-      success: true, start: Number(raw.start ?? start), totalCount: raw.total_count,
-      events: raw.events.map((event: any) => {
-        if (typeof event.listingid !== 'string' || !event.listingid || !Number.isInteger(event.event_type)
-          || !Number.isFinite(event.time_event) || event.time_event < 0) throw new Error('Malformed market history event');
-        const purchaseId = typeof event.purchaseid === 'string' ? event.purchaseid : undefined;
-        const listingAsset = raw.listings?.[event.listingid]?.asset;
-        const assetId = typeof listingAsset?.id === 'string' && listingAsset.id ? listingAsset.id : undefined;
-        return {
-          eventId: [event.listingid, purchaseId ?? '', event.event_type, event.time_event, event.time_event_fraction ?? 0].join(':'),
-          listingId: event.listingid, ...(purchaseId ? { purchaseId } : {}), ...(assetId ? { assetId } : {}), eventType: event.event_type,
-          occurredAt: new Date(event.time_event * 1000 + Math.floor(Number(event.time_event_fraction ?? 0) / 1_000_000)).toISOString(),
-          raw: { event, listing: raw.listings?.[event.listingid] ?? null,
-            purchase: purchaseId ? raw.purchases?.[`${event.listingid}_${purchaseId}`] ?? null : null,
-            // The asset's description, from the `assets` map beside the events, when the body carries one.
-            asset: assetDescription(raw, raw.listings?.[event.listingid]?.asset) }
-        };
-      })
-    };
-  }
-
   /**
-   * The 2026 market's own history read, `GET /market/actions?q=QueryMyHistory`, the same log as
-   * `myhistory/render` with the moment each listing went live (corpus
-   * `steamcommunity.market.query-my-history`). Times are unix milliseconds; a listing time of zero
-   * or none is left unset. A refused page pair is HTTP 400 with `eResult` 8 and throws
+   * The market's history read, `GET /market/actions?q=QueryMyHistory`, with the moment each listing
+   * went live (corpus `steamcommunity.market.query-my-history`). Times are unix milliseconds; a
+   * listing time of zero or none is left unset. The request carries what the venue's own page sends
+   * with it: the query-action header, a JSON `Accept`, an `Accept-Language` and the history page as
+   * its referer. A refused page pair is HTTP 400 with `eResult` 8 and throws
    * `query-my-history-refused`; anything else that is not a page throws as malformed, so an empty
    * page is only ever one Steam sent as a page.
    */
   async getMyHistoryActionsPage(accountId: AccountId, start: number, count: number): Promise<MyHistoryActionsPage> {
     const url = `${MARKET_BASE}/actions?q=QueryMyHistory&qp=${encodeURIComponent(JSON.stringify([start, count]))}`;
     const response = await this.request(accountId, url, {
-      headers: { Accept: 'application/json', Referer: `${MARKET_BASE}/history`, 'x-valve-request-type': 'queryAction' }
+      headers: { Accept: 'application/json', 'Accept-Language': 'en-US,en;q=0.9', Referer: `${MARKET_BASE}/history`, 'x-valve-request-type': 'queryAction' }
     }, this.historyActionsTimeoutMs);
     const raw = await parseJson(response);
     const data = raw?.data;
@@ -97,24 +69,93 @@ export class SteamMarketAdapter implements SteamMarketPort {
     return { start, count, more: data.bMore, events: data.rgEvents.map(historyAction) };
   }
 
-  async getMyListingsPage(accountId: AccountId, start: number, count: number): Promise<MyListingsPage> {
-    const response = await this.request(accountId, `${MARKET_BASE}/mylistings/render/?norender=1&start=${start}&count=${count}&l=&query=`, {
-      headers: { Accept: '*/*', Referer: `${MARKET_BASE}/` }
-    });
-    const raw = await parseJson(response);
-    if (!response.ok || raw?.success !== true) throw new Error(`mylistings failed: HTTP ${response.status}`);
-    const assets = raw.assets ?? {};
-    const mapListing = (listing: any): MarketListing => normalizeListing(listing, assets);
+  /**
+   * One page of the account's book, read the way the 2026 market's own pages read it:
+   * `QueryMyListings` one category at a time (corpus `steamcommunity.market.query-my-listings`) and
+   * `QueryMyBuyOrders` (`steamcommunity.market.query-my-buy-orders`), both on `GET /market/actions`.
+   * `mylistings/render`, which answered all of it in one body, answers HTTP 404 since 2026-12-03.
+   *
+   * Steam answers only the pages the market page asks for: `[0,50]`, then `[50,25]`, `[75,25]`, and
+   * so on; it refused `[0,25]` and `[50,50]`. So a `start` of 0 reads `[0,50]`, a start of 50 or
+   * more that is a multiple of 25 reads `[start,25]`, whatever `count` asks, and any other start
+   * throws `query-my-listings-refused` before a request is made. The page holds the active listings
+   * Steam sent, which may be fewer than were asked for, and `totalCount` is Steam's count of them.
+   *
+   * The page at start 0 also carries the hold and confirmation categories and the standing buy
+   * orders, each read whole with the same paging until Steam's count of it is reached. `bMore` is
+   * not read: it was true on a first page that already held the only buy order there was. A later
+   * page carries neither.
+   *
+   * A page is only ever one Steam sent as a page (rule 5), so everything else throws: HTTP 400 with
+   * `eResult` 8 is a refused pair (`query-my-listings-refused`); HTTP 200 with `eResult` 8 and no
+   * rows is a start past the end of a book that shrank while it was read
+   * (`query-my-listings-past-end`); a category that ends before its count, a body that is not the
+   * route's JSON (a signed-out session is redirected to a page) and any other status are failed
+   * reads, with the status in the message so that a 429 reads as one.
+   */
+  async getMyListingsPage(accountId: AccountId, start: number, _count: number): Promise<MyListingsPage> {
+    const size = actionPageSize(start);
+    if (size === null) throw new Error(`query-my-listings-refused: Steam pages the book 50 at 0, then 25 at a time, and has no page at ${start}`);
+    const active = await this.listingsPage(accountId, 'active', start, size);
+    const first = start === 0;
     return {
       success: true,
-      start: Number(raw.start ?? start),
-      totalCount: Number(raw.total_count),
-      listings: array(raw.listings).map(mapListing),
-      listingsOnHold: array(raw.listings_on_hold).map(mapListing),
-      listingsToConfirm: array(raw.listings_to_confirm).map(mapListing),
-      numActiveListings: Number(raw.num_active_listings ?? 0),
-      buyOrders: array(raw.buy_orders).map(normalizeBuyOrder)
+      start,
+      totalCount: active.total,
+      listings: active.rows,
+      listingsOnHold: first ? await this.wholeListingsCategory(accountId, 'onhold') : [],
+      listingsToConfirm: first ? await this.wholeListingsCategory(accountId, 'pendingconfirmation') : [],
+      numActiveListings: active.total,
+      buyOrders: first ? await this.wholeBuyOrders(accountId) : []
     };
+  }
+
+  /** One `QueryMyListings` page of one category: its rows, and Steam's count of the category. */
+  private async listingsPage(accountId: AccountId, category: ListingsCategory, start: number, count: number): Promise<{ rows: MarketListing[]; total: number }> {
+    const data = await this.queryAction(accountId, 'QueryMyListings', [start, count, { bGetAllData: true, category }], `${MARKET_BASE}/activelistings`, 'query-my-listings');
+    const rows = data['rgListings'];
+    if (Number(data['eResult']) === 8 && (!Array.isArray(rows) || rows.length === 0)) throw new Error('query-my-listings-past-end');
+    const total = minorUnits(data['cTotalListings']);
+    if (Number(data['eResult']) !== 1 || !Array.isArray(rows) || total === null) throw new Error(`QueryMyListings malformed: the ${category} page at ${start}`);
+    return { rows: rows.map(queryListing), total };
+  }
+
+  /** Every listing of one category, paged as the market page pages it, until Steam's count of the category is reached. */
+  private async wholeListingsCategory(accountId: AccountId, category: ListingsCategory): Promise<MarketListing[]> {
+    return walkWhole(`QueryMyListings ${category}`, (start, count) => this.listingsPage(accountId, category, start, count));
+  }
+
+  /** Every standing buy order of the account, from `QueryMyBuyOrders` with rows asked for (`true`), until Steam's count of them is reached. */
+  private async wholeBuyOrders(accountId: AccountId): Promise<MarketBuyOrder[]> {
+    return walkWhole('QueryMyBuyOrders', async (start, count) => {
+      const data = await this.queryAction(accountId, 'QueryMyBuyOrders', [start, count, true], `${MARKET_BASE}/buyorders`, 'query-my-buy-orders');
+      const rows = data['rgBuyOrders'];
+      if (Number(data['eResult']) === 8 && (!Array.isArray(rows) || rows.length === 0)) throw new Error('query-my-buy-orders-past-end');
+      const total = minorUnits(data['cTotalBuyOrders']);
+      if (Number(data['eResult']) !== 1 || !Array.isArray(rows) || total === null) throw new Error(`QueryMyBuyOrders malformed: the page at ${start}`);
+      return { rows: rows.map(queryBuyOrder), total };
+    });
+  }
+
+  /**
+   * One query of the 2026 market's action route (corpus `steamcommunity.concept.market-actions`):
+   * `GET /market/actions?q=<name>&qp=<the parameters as JSON>`, with the request-type header and a
+   * language, as the market page sends them. Answers the body's `data` when the answer was HTTP 200
+   * with JSON that carries it; HTTP 400 with `eResult` 8 throws `<refusal>-refused`, and anything
+   * else throws with the HTTP status in its message.
+   */
+  private async queryAction(accountId: AccountId, name: string, params: readonly unknown[], referer: string, refusal: string): Promise<Record<string, unknown>> {
+    const url = `${MARKET_BASE}/actions?q=${name}&qp=${encodeURIComponent(JSON.stringify(params))}`;
+    const response = await this.request(accountId, url, {
+      headers: { Accept: 'application/json', 'Accept-Language': 'en-US,en;q=0.9', Referer: referer, 'x-valve-request-type': 'queryAction' }
+    });
+    const raw = await parseJson(response);
+    const data = raw !== null && typeof raw === 'object' ? (raw as { data?: unknown }).data : undefined;
+    const body = data !== null && typeof data === 'object' && !Array.isArray(data) ? data as Record<string, unknown> : null;
+    if (response.status === 400 && Number(body?.['eResult']) === 8) throw new Error(`${refusal}-refused: HTTP 400`);
+    if (response.status !== 200) throw new Error(`${name} failed: HTTP ${response.status}`);
+    if (!body) throw new Error(`${name} malformed: HTTP ${response.status}`);
+    return body;
   }
 
   async createSellListing(accountId: AccountId, assetId: string, priceReceiveCents: number): Promise<MutationOutcome> {
@@ -472,8 +513,8 @@ export class SteamMarketAdapter implements SteamMarketPort {
    * Node's fetch does not persist `Set-Cookie` across redirects. Steam's market homepage
    * answers that way (set a country/session cookie, then bounce), which turns a valid web
    * session into `redirect count exceeded` and looks like a missing wallet. JSON XHR
-   * endpoints do not do this dance, which is why `mylistings` can succeed while `/market/`
-   * fails. Only GET is followed, and only onto steamcommunity.com — a POST redirect is
+   * endpoints do not do this dance, which is why the book's JSON reads can succeed while
+   * `/market/` fails. Only GET is followed, and only onto steamcommunity.com — a POST redirect is
    * never replayed.
    */
   private async getFollowingCommunityRedirects(cookies: string[], url: string, init: RequestInit, timeoutMs = this.timeoutMs): Promise<Response> {
@@ -617,16 +658,64 @@ function walletQueryIn(value: unknown, depth: number): Record<string, unknown> |
   return null;
 }
 
-function normalizeListing(listing: any, assets: any): MarketListing {
-  const rawAsset = listing.asset ?? findAsset(assets, listing);
-  const price = Number(listing.price ?? 0);
-  const fee = Number(listing.fee ?? 0);
+/** A category of `QueryMyListings`, as the market page names them. */
+type ListingsCategory = 'active' | 'onhold' | 'pendingconfirmation';
+
+/**
+ * How many rows the market page asks its `QueryMy*` reads for at `start`: 50 at 0, then 25 at each
+ * multiple of 25 from 50. `null` for any other start, a pair Steam refuses (corpus
+ * `steamcommunity.concept.market-actions`).
+ */
+function actionPageSize(start: number): number | null {
+  if (start === 0) return 50;
+  return Number.isSafeInteger(start) && start >= 50 && start % 25 === 0 ? 25 : null;
+}
+
+/**
+ * Reads pages `[0,50]`, `[50,25]`, `[75,25]`, … until Steam's count is reached. A page that comes
+ * back empty or short before then, or with another count, means the list changed while it was read,
+ * and throws: the walk is not whole, and only a whole one may say what is absent (rule 5).
+ */
+async function walkWhole<T>(what: string, read: (start: number, count: number) => Promise<{ rows: T[]; total: number }>): Promise<T[]> {
+  const rows: T[] = [];
+  let total: number | null = null;
+  for (let start = 0; ; start += start === 0 ? 50 : 25) {
+    const count = actionPageSize(start)!;
+    const page = await read(start, count);
+    if (total !== null && page.total !== total) throw new Error(`${what} changed while it was read: ${total} then ${page.total}`);
+    total = page.total;
+    rows.push(...page.rows);
+    if (rows.length >= total) return rows;
+    if (page.rows.length < count) throw new Error(`${what} ended at ${rows.length} of ${total}`);
+  }
+}
+
+/**
+ * One `QueryMyListings` row as the port carries it. The prices are the listing's own, in integer
+ * cents of its currency: `price` is what the seller receives (rule 4) and `fee` is Steam's and the
+ * publisher's together, so the buyer pays their sum. `currencyid` is the wallet's code plus 2000.
+ *
+ * The asset is `listing.asset`, the listed item as it stands in the inventory (context 2): its id
+ * is the one `sellitem` was sent, and the one the item keeps if the listing is cancelled. The row's
+ * outer `asset` is the listed copy on context 16; it carried the same id in every row captured.
+ * A row without a listing id, an asset id or a whole price throws, so a page never names an item
+ * it did not read.
+ */
+function queryListing(row: any): MarketListing {
+  const listing = row?.listing;
+  const asset = listing?.asset;
+  const price = minorUnits(listing?.price);
+  const fee = minorUnits(listing?.fee);
+  if (typeof listing?.listingid !== 'string' || !listing.listingid || typeof asset?.id !== 'string' || !asset.id || price === null || fee === null) {
+    throw new Error('QueryMyListings malformed: a row without a listing id, an asset id or a whole price and fee');
+  }
+  const description = row.description ?? {};
   const result: MarketListing = {
-    listingId: String(listing.listingid),
+    listingId: listing.listingid,
     asset: {
-      appId: Number(rawAsset?.appid ?? 730),
-      assetId: String(rawAsset?.assetid ?? rawAsset?.id),
-      marketHashName: String(rawAsset?.market_hash_name ?? rawAsset?.market_name ?? '')
+      appId: Number(asset.appid ?? 730),
+      assetId: asset.id,
+      marketHashName: String(description.market_hash_name ?? description.market_name ?? '')
     },
     priceReceiveCents: price,
     feeCents: fee,
@@ -639,38 +728,55 @@ function normalizeListing(listing: any, assets: any): MarketListing {
 }
 
 /**
- * One `QueryMyHistory` event as the port carries it. The listing id is a string and stays one (a
- * 19-digit id is not a JavaScript number); `time_event` and `time_listing` are unix milliseconds.
+ * One `QueryMyBuyOrders` row as the port carries it: the order is the row's `order`, in the shape
+ * the old book's `buy_orders` had. `price` is whole minor units of `wallet_currency` for one unit.
+ *
+ * Every field the engine decides on must be there as Steam sends it: the order id, the item's name
+ * (the order's own, or its description's), the currency, the price, the units asked for and the
+ * units still wanted. A row without one of them throws, so a row of another shape fails the read
+ * rather than standing in the book as an order at no price, or as one that never fills.
+ */
+function queryBuyOrder(row: any): MarketBuyOrder {
+  const order = row?.order;
+  const hashName = order?.hash_name ?? row?.description?.market_hash_name;
+  const currency = minorUnits(order?.wallet_currency);
+  const price = minorUnits(order?.price);
+  const quantity = minorUnits(order?.quantity);
+  const remaining = minorUnits(order?.quantity_remaining);
+  if (typeof order?.buy_orderid !== 'string' || !order.buy_orderid || typeof hashName !== 'string' || !hashName
+    || currency === null || price === null || quantity === null || remaining === null) {
+    throw new Error('QueryMyBuyOrders malformed: a row without an order id, a name, a currency, a whole price or its units');
+  }
+  return normalizeBuyOrder({ ...order, hash_name: hashName });
+}
+
+/**
+ * One `QueryMyHistory` event as the port carries it. The listing id and the asset id are strings
+ * and stay so (a 19-digit id is not a JavaScript number); `time_event` and `time_listing` are unix
+ * milliseconds. A unit count that is not a whole number of at least one is malformed, because the
+ * count decides the event's key (`historyEventKey`).
  */
 function historyAction(event: any): MarketHistoryAction {
   const listingId = event?.listing?.listingid;
   if (typeof listingId !== 'string' || !listingId || !Number.isInteger(event.event_type)
     || !Number.isSafeInteger(event.time_event) || event.time_event < 0) throw new Error('QueryMyHistory malformed: an event without a listing, a type or a time');
   const listedMs = event.time_listing;
-  const units = Number(event.listing?.asset?.original_amount);
+  const asset = event.listing?.asset;
+  const stated = asset?.original_amount;
+  const units = Number(stated);
+  if (stated !== undefined && stated !== null && (!Number.isSafeInteger(units) || units < 1)) throw new Error('QueryMyHistory malformed: a listing with no whole number of units');
+  const assetId = asset?.id;
   const hashName = event.description?.market_hash_name;
   return {
     listingId,
     eventType: event.event_type,
     occurredAt: new Date(event.time_event).toISOString(),
     ...(Number.isSafeInteger(listedMs) && listedMs > 0 ? { listedAt: new Date(listedMs).toISOString() } : {}),
-    ...(event.listing?.asset?.original_amount !== undefined && Number.isSafeInteger(units) ? { listingUnits: units } : {}),
+    ...(stated !== undefined && stated !== null ? { listingUnits: units } : {}),
+    ...(typeof assetId === 'string' && assetId ? { assetId } : {}),
     ...(typeof hashName === 'string' && hashName ? { hashName } : {}),
     raw: event
   };
-}
-
-/** The description of a listing's asset in a response's `assets` map, keyed by app, context and id; null when the body has none. */
-function assetDescription(raw: any, asset: any): any {
-  if (!asset || typeof asset !== 'object') return null;
-  return raw?.assets?.[String(asset.appid)]?.[String(asset.contextid)]?.[String(asset.id)] ?? null;
-}
-
-function findAsset(assets: any, listing: any): any {
-  const appId = String(listing.asset?.appid ?? 730);
-  const contextId = String(listing.asset?.contextid ?? 2);
-  const assetId = String(listing.asset?.id ?? listing.asset?.assetid ?? '');
-  return assets?.[appId]?.[contextId]?.[assetId] ?? assets?.[appId]?.[assetId] ?? {};
 }
 
 function normalizeBuyOrder(order: any): MarketBuyOrder {
@@ -752,10 +858,6 @@ function ambiguous(error: unknown): Ambiguous {
     ? 'timeout'
     : lower.includes('json') ? 'malformed' : 'transport';
   return { kind: 'AMBIGUOUS', cause, raw: message };
-}
-
-function array(value: unknown): any[] {
-  return Array.isArray(value) ? value : [];
 }
 
 function optional(target: Record<string, string | number>, key: string, value: string | undefined): void {

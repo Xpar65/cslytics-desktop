@@ -37,34 +37,42 @@ export type MarketBuyOrder = {
   quantityRemaining: number;
 };
 
+/**
+ * One page of the account's book, as `SteamMarketPort.getMyListingsPage` reads it.
+ *
+ * The venue pages the book its own way: 50 rows at `start` 0, then 25 at a time from 50 (`[0, 50]`,
+ * `[50, 25]`, `[75, 25]`, …). Any other `start` is refused before a request, with an error that
+ * names `query-my-listings-refused`, as the venue refuses any other pair; `count` is not honoured,
+ * and a page holds what the venue's page holds. A page past the end throws
+ * `query-my-listings-past-end`. Neither is an empty book.
+ *
+ * Only `listings` is paged. The page at `start` 0 carries `listingsOnHold`, `listingsToConfirm` and
+ * `buyOrders` whole, each read to its own count; every later page carries them empty. A walk takes
+ * them from its page at 0, and concludes a listing absent only once `listings` has reached
+ * `totalCount` on pages that all came back.
+ */
 export type MyListingsPage = {
   success: true;
+  /** The offset of this page's first `listings` row. */
   start: number;
+  /** The active listings the venue counts: never those on hold or waiting for a confirmation. */
   totalCount: number;
+  /** This page's active listings. */
   listings: MarketListing[];
+  /** Every listing on hold, on the page at `start` 0 only. */
   listingsOnHold: MarketListing[];
+  /** Every listing waiting for its confirmation, on the page at `start` 0 only. */
   listingsToConfirm: MarketListing[];
+  /** Every standing buy order, on the page at `start` 0 only. */
   buyOrders: MarketBuyOrder[];
   numActiveListings: number;
 };
 
-/** Raw venue event codes are interpreted only by the engine. */
-export type MarketHistoryEvent = {
-  eventId: string;
-  listingId: string;
-  purchaseId?: string;
-  /** The asset the listing named, when the body carried it: what binds a sale to a request the book never showed. */
-  assetId?: string;
-  eventType: number;
-  occurredAt: string;
-  raw: unknown;
-};
-export type MyHistoryPage = { success: true; start: number; totalCount: number; events: MarketHistoryEvent[] };
-
 /**
- * One event of the 2026 market's own history read, `QueryMyHistory`: the same log as
- * `MarketHistoryEvent`, without the purchase id the old route names an event by, and with the
- * moment the listing went live. Raw venue codes stay uninterpreted, as above.
+ * One event of the account's market history, as the market's history read (`QueryMyHistory`)
+ * gives it: a sale of one of the account's listings, or a purchase of someone else's. The venue
+ * names no purchase id and no event id; `historyEventKey` is the identity an event is held under.
+ * Raw venue event codes are interpreted only by the engine.
  */
 export type MarketHistoryAction = {
   listingId: string;
@@ -75,14 +83,26 @@ export type MarketHistoryAction = {
   listedAt?: string;
   /** How many units the listing was created with (`original_amount`), when the body said. */
   listingUnits?: number;
+  /**
+   * The asset the listing named (`listing.asset.id`), when the body said. On a sale it is the
+   * account's own item that sold, which is what binds a sale to a request the book never showed. On
+   * a purchase it is the seller's asset id, never the id of the item received.
+   */
+  assetId?: string;
   /** What the body's description called the item, when it carried one. */
   hashName?: string;
+  /**
+   * The event as the venue sent it. Its money is read from `purchase`: on a sale,
+   * `received_amount` in `received_currencyid`; on a purchase, `paid_amount` and `paid_fee` in
+   * `currencyid`. Amounts are strings of integer minor units and a currency id is the wallet's
+   * currency code plus 2000.
+   */
   raw: unknown;
 };
 
 /**
- * A page of `QueryMyHistory`. There is no total: `more` is the venue's only word on whether the
- * log goes on, and a page is addressed by the offset and count it was asked for.
+ * A page of `QueryMyHistory`, newest event first. There is no total: `more` is the venue's only
+ * word on whether the log goes on, and a page is addressed by the offset and count it was asked for.
  */
 export type MyHistoryActionsPage = { start: number; count: number; more: boolean; events: MarketHistoryAction[] };
 
@@ -243,14 +263,16 @@ function integerOrNull(value: unknown): number | null {
 }
 
 export interface SteamMarketPort {
-  getMyHistoryPage(accountId: AccountId, start: number, count: number): Promise<MyHistoryPage>;
   /**
-   * The same log through the 2026 market's own read, for the listing time each event carries.
-   * Optional: a port without it reads no listing times, and nothing else depends on it. The venue
-   * answers only the pages its own page asks for, `[0, 50]` and then `[start + count, 25]`; any
-   * other pair is refused, and a refusal throws `query-my-history-refused`.
+   * One page of the account's market history (`QueryMyHistory`): the read the history walk proves
+   * sales and purchases from, and the listing times read too. The venue answers only the pages its
+   * own page asks for, `[0, 50]` and then `[start + count, 25]`; any other pair is refused, and a
+   * refusal throws `query-my-history-refused`. Anything that is not a page throws, so an empty page
+   * is only ever one the venue sent as a page. Only sales (type 3) and purchases (type 4) appear.
+   * `more` false ends the log: the last page is the short one that says it, and an aligned page past
+   * the end answers as an ordinary empty page with `more` false, never as a refusal.
    */
-  getMyHistoryActionsPage?(accountId: AccountId, start: number, count: number): Promise<MyHistoryActionsPage>;
+  getMyHistoryActionsPage(accountId: AccountId, start: number, count: number): Promise<MyHistoryActionsPage>;
   getMyListingsPage(accountId: AccountId, start: number, count: number): Promise<MyListingsPage>;
   createSellListing(accountId: AccountId, assetId: AssetId, priceReceiveCents: number): Promise<MutationOutcome>;
   removeListing(accountId: AccountId, listingId: ListingId): Promise<MutationOutcome>;

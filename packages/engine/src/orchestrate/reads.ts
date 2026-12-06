@@ -1033,7 +1033,7 @@ export class ReadBroker implements Reading {
         const result = await services.market.sync(accountId);
         return walked(result.observationId, result.complete);
       }
-      case 'steam-market-history': return walked(await services.market.orders.syncHistory(accountId, undefined, { yield: this.yieldsTo(accountId, ref) }));
+      case 'steam-market-history': return walked(await services.market.orders.syncHistory(accountId, { yield: this.yieldsTo(accountId, ref) }));
       case 'steam-market-listing-times': {
         // Its own observation, on its own surface: whatever this walk does, the history walk's is untouched.
         if (!services.listingTimes?.enabled(accountId)) return { kind: 'no-venue' };

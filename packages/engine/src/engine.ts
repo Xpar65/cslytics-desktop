@@ -669,8 +669,8 @@ export class TradingEngine {
     return this.database.resolveGoalConflict(accountId, desiredId, resolution, this.context.now());
   }
   converge(accountId: AccountId) { return this.convergenceService.converge(accountId); }
-  syncMarketHistory(accountId: AccountId, pageSize?: number) {
-    return this.settledAfter(accountId, this.marketService.orders.syncHistory(accountId, pageSize));
+  syncMarketHistory(accountId: AccountId) {
+    return this.settledAfter(accountId, this.marketService.orders.syncHistory(accountId));
   }
 
   /** One walk of the listing times, outside the broker: the scenarios' direct read. It earns no settle. */

@@ -2,6 +2,7 @@ import type { EngineDatabase } from '../db/database.js';
 import { ACCOUNT_MARKET, ACCOUNT_WALLET, surfaceEvidence, surfaceName } from '../kernel/evidence.js';
 import type { EngineContext } from '../kernel/context.js';
 import { LedgerStore } from '../db/ledger.js';
+import { OrderStore } from '../db/orders.js';
 import { DEFAULT_BUY_ORDER_ADMISSION, commitmentCapCents, type BuyOrderAdmissionPolicy } from '../kernel/context.js';
 
 export { DEFAULT_BUY_ORDER_ADMISSION, admissionPolicy, commitmentCapCents, type BuyOrderAdmission, type BuyOrderAdmissionPolicy } from '../kernel/context.js';
@@ -67,11 +68,12 @@ export type WalletAvailability = {
 };
 
 /**
- * What the latest wallet observation leaves free to commit, in its own currency.
+ * What the latest wallet observation leaves free to commit to standing buy orders, in its own
+ * currency.
  *
  * `currency` is what the caller is about to spend in; a wallet in another currency is a
  * refusal, because nothing here converts money (BUY-09). `policy` is a standing buy order's cap
- * (BUY-11); a store purchase spends the balance itself and never passes one.
+ * (BUY-11). A store purchase spends the balance itself and is admitted by `walletSpendable`.
  */
 export function walletAvailability(database: EngineDatabase, accountId: string, currency: number, policy: BuyOrderAdmissionPolicy = DEFAULT_BUY_ORDER_ADMISSION): WalletAvailability {
   const wallet = database.raw().prepare(`
@@ -89,4 +91,43 @@ export function walletAvailability(database: EngineDatabase, accountId: string, 
     capCents,
     availableCents: capCents - reservedCents - externalCents
   };
+}
+
+/*
+ * A spend paid from the balance at once: an in-game store purchase (STORE-02, revised 2026-12-01).
+ * It must fit in the balance less what our other purchases not yet settled are taking from it.
+ * A standing buy order is not money spent: Steam lets orders stand at many times the balance and
+ * takes the money only when a listing reaches one, so no order's total is taken off, ours or
+ * anyone else's. What a purchase must not do is leave the wallet unable to pay a standing order it
+ * pays now: a listing that reaches an order the wallet no longer pays cancels the order and fills
+ * none behind it (corpus `steamcommunity.market.createbuyorder`, captured 2026-11-24).
+ */
+
+export type WalletSpendable = {
+  balanceCents: number;
+  /** What our purchases not yet settled are taking from the balance. */
+  spendingCents: number;
+  /** The balance less that: the most a purchase paid at once may spend. */
+  spendableCents: number;
+};
+
+/** What the latest wallet observation leaves for a purchase paid at once, in its own currency; a wallet in another currency is a refusal (BUY-09). */
+export function walletSpendable(database: EngineDatabase, accountId: string, currency: number): WalletSpendable {
+  const wallet = database.raw().prepare(`
+    SELECT balance_cents, currency FROM wallet_snapshot WHERE account_id=? ORDER BY id DESC LIMIT 1
+  `).get(accountId) as { balance_cents: number; currency: number } | undefined;
+  if (!wallet) throw new AdmissionRefused('STALE_MONEY_EVIDENCE', 'No wallet snapshot');
+  if (wallet.currency !== currency) throw new AdmissionRefused('CURRENCY', 'Wallet and order currency differ');
+  const spendingCents = new LedgerStore(database).spendingReservedCents(accountId);
+  return { balanceCents: wallet.balance_cents, spendingCents, spendableCents: wallet.balance_cents - spendingCents };
+}
+
+/**
+ * The dearest unit price of a standing Steam buy order that a wallet holding `nowCents` pays and
+ * one holding `afterCents` would not, or null when a spend of the difference strands none. An
+ * order the wallet already cannot pay is not counted: the spend changes nothing for it.
+ */
+export function strandedOrderUnitCents(database: EngineDatabase, accountId: string, nowCents: number, afterCents: number): number | null {
+  if (afterCents >= nowCents) return null;
+  return new OrderStore(database).dearestStandingSteamBuyUnitCents(accountId, Math.max(afterCents, -1), nowCents);
 }

@@ -1,4 +1,5 @@
 import type { EngineDatabase } from '../../db/database.js';
+import { historyCoverageOf } from '../../db/market-history.js';
 import { TradeStore } from '../../db/trades.js';
 
 /**
@@ -60,13 +61,12 @@ export function historyCoverage(database: EngineDatabase, accountId: string): Hi
       const remaining = coverage.reachedEnd ? 0 : coverage.total === null ? null : Math.max(0, coverage.total - coverage.coveredCount);
       return { ...base, surface, covered: coverage.coveredCount, total: coverage.total, remaining, stopped: coverage.stopped ?? null };
     }
-    const row = database.checkpoint(accountId, surface);
-    const cursor = row ? JSON.parse(row.cursor_json) as { coveredCount?: unknown; remaining?: unknown; stopped?: unknown } : undefined;
-    if (!cursor || !Number.isSafeInteger(cursor.coveredCount) || !Number.isSafeInteger(cursor.remaining)) {
-      return { ...base, surface, covered: 0, total: null, remaining: null, stopped: null };
-    }
-    const covered = cursor.coveredCount as number;
-    const remaining = cursor.remaining as number;
-    return { ...base, surface, covered, total: covered + remaining, remaining, stopped: typeof cursor.stopped === 'string' ? cursor.stopped : null };
+    // The market's history read names no total: what lies below the boundary is known once the end
+    // is reached, or while a cursor carried over from a read that named one still counts it down.
+    const coverage = historyCoverageOf(database.checkpoint(accountId, surface)?.cursor_json);
+    if (!coverage) return { ...base, surface, covered: 0, total: null, remaining: null, stopped: null };
+    const covered = coverage.coveredCount;
+    const remaining = coverage.remaining;
+    return { ...base, surface, covered, total: remaining === null ? null : covered + remaining, remaining, stopped: coverage.stopped ?? null };
   });
 }

@@ -22,7 +22,8 @@ export { MARKETPLACE_FEES, buyerPaysFor, listPriceOf, quoteFromBuyer, quoteFromR
 export { CSFLOAT_LISTING_RETURNED, csfloatListingAnswer, csfloatListingInEffect } from './csfloat/listings.js';
 export { KIT_ATTRIBUTES_BY_ITEM, KIT_ATTRIBUTES_BY_QUALITY, attributeValue, commodityMatchKey, kitToken, matchKey } from './item-key.js';
 export { STEAM_ID64_BASE, accountIdFromSteamId64, steamId64FromAccountId } from './steam-id.js';
-export { marketHistoryEventKey } from './history-key.js';
+export type { HistoryEventKeyInput } from './history-key.js';
+export { historyEventKey } from './history-key.js';
 export type { WearBand } from './wear.js';
 export { WEAR_TIERS, kindKey, kindKeySql, wearBand, wearBandSql } from './wear.js';
 

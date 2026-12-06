@@ -582,8 +582,77 @@ export const MIGRATIONS: readonly Migration[] = [
       // written before this, and on a read that learned none: the table still answers for those.
       addColumn(sqlite, 'wallet_snapshot', 'market_minimum_cents', 'INTEGER');
     }
+  },
+  {
+    version: 37,
+    name: 'a market-history event is held under the key the history read can name',
+    up(sqlite) {
+      // The route that named each event by its purchase id and a split time answered HTTP 404 on
+      // 2026-12-03, and the read that replaced it names neither. Every row takes the key that read
+      // can name (`historyEventKey`), and keeps the old id beside it; the ledger rows and the walk's
+      // boundary follow it, so the first walk after this joins the record rather than writing each
+      // event and posting its money a second time.
+      addColumn(sqlite, 'market_history', 'route_event_id', 'TEXT');
+      rekeyMarketHistory37(sqlite);
+    }
   }
 ];
+
+/**
+ * Migration 37: re-keys every `market_history` row to `<listing_id>:<event_type>` when it is the
+ * only row of its account, listing and type, and to `<listing_id>:<event_type>:<ms>` when it shares
+ * them, `<ms>` its stored time in unix milliseconds. The old id goes to `route_event_id`; the
+ * ledger's `market-history:<old>` becomes `market-history:<new>`, wherever a row names it as its
+ * own key or as the key it corrects; the history cursor's `boundaryEventId` follows its row.
+ *
+ * Idempotent: a row already under its key is left alone. A row whose key another row already holds
+ * (two events of one listing and type in one millisecond) keeps its old id: the walk then holds the
+ * event under the other row, which is what it would do with the second of two such events it read.
+ * The rule is inlined here, never imported, so what this migration does cannot change after it shipped.
+ */
+function rekeyMarketHistory37(sqlite: DatabaseSync): void {
+  const rows = sqlite.prepare(`SELECT h.account_id, h.event_id, h.listing_id, h.event_type, h.occurred_at,
+      (SELECT COUNT(*) FROM market_history o WHERE o.account_id=h.account_id AND o.listing_id=h.listing_id AND o.event_type=h.event_type) AS shared
+    FROM market_history h WHERE h.listing_id IS NOT NULL ORDER BY h.account_id, h.occurred_at, h.event_id`).all() as Array<{
+    account_id: string; event_id: string; listing_id: string; event_type: number; occurred_at: string; shared: number;
+  }>;
+  const taken = sqlite.prepare('SELECT 1 FROM market_history WHERE account_id=? AND event_id=?');
+  const rekey = sqlite.prepare('UPDATE market_history SET event_id=?, route_event_id=COALESCE(route_event_id, ?) WHERE account_id=? AND event_id=?');
+  const ledger = sqlite.prepare('UPDATE OR IGNORE economic_event SET source_key=? WHERE account_id=? AND source_key=?');
+  const moved = new Map<string, Map<string, string>>();
+  for (const row of rows) {
+    if (!/^\S+$/.test(row.listing_id) || row.listing_id.includes(':')) continue;
+    const ms = Date.parse(row.occurred_at);
+    if (!Number.isSafeInteger(ms) || ms < 0) continue;
+    const key = row.shared > 1 ? `${row.listing_id}:${row.event_type}:${ms}` : `${row.listing_id}:${row.event_type}`;
+    if (key === row.event_id || taken.get(row.account_id, key)) continue;
+    rekey.run(key, row.event_id, row.account_id, row.event_id);
+    ledger.run(`market-history:${key}`, row.account_id, `market-history:${row.event_id}`);
+    const account = moved.get(row.account_id) ?? new Map<string, string>();
+    account.set(row.event_id, key);
+    moved.set(row.account_id, account);
+  }
+  // The ledger has no index on the key a row corrects, so the rows that correct anything are read
+  // once and each is written by its own key. Asking the ledger per event instead read an account's
+  // whole ledger for every event of its history: minutes on a log of thirty thousand events.
+  const correcting = sqlite.prepare('SELECT account_id, source_key, corrects_source_key FROM economic_event WHERE corrects_source_key IS NOT NULL')
+    .all() as Array<{ account_id: string; source_key: string; corrects_source_key: string }>;
+  const corrects = sqlite.prepare('UPDATE economic_event SET corrects_source_key=? WHERE account_id=? AND source_key=?');
+  const posted = 'market-history:';
+  for (const row of correcting) {
+    if (!row.corrects_source_key.startsWith(posted)) continue;
+    const key = moved.get(row.account_id)?.get(row.corrects_source_key.slice(posted.length));
+    if (key !== undefined) corrects.run(`${posted}${key}`, row.account_id, row.source_key);
+  }
+  const cursors = sqlite.prepare("SELECT account_id, scope_id, cursor_json FROM surface_state WHERE surface='steam-market-history' AND cursor_json IS NOT NULL")
+    .all() as Array<{ account_id: string; scope_id: string; cursor_json: string }>;
+  const write = sqlite.prepare("UPDATE surface_state SET cursor_json=? WHERE account_id=? AND surface='steam-market-history' AND scope_id=?");
+  for (const row of cursors) {
+    const cursor = JSON.parse(row.cursor_json) as { boundaryEventId?: unknown };
+    const key = typeof cursor.boundaryEventId === 'string' ? moved.get(row.account_id)?.get(cursor.boundaryEventId) : undefined;
+    if (key !== undefined) write.run(JSON.stringify({ ...cursor, boundaryEventId: key }), row.account_id, row.scope_id);
+  }
+}
 
 /** `work_step` as migration 34 rebuilds it: migration 32's shape with `EDIT_PRICE` in its alphabet. */
 const WORK_STEP_34 = `CREATE TABLE IF NOT EXISTS work_step (

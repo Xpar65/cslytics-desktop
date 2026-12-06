@@ -11,11 +11,11 @@ import { assertAccountScope, bounded } from './paging.js';
  * Every buy order a venue is showing as open, across a scope and both venues, in one answer.
  *
  * Two books, one list. Steam's is the `BUY` side of `venue_order`, written by the market walk:
- * `mylistings` returns every open order on its first page, and a *complete* walk ends an order it
- * no longer shows. CSFloat's is the `BUY` side of the same table on its venue, written by the
- * own-book walk, which marks a row gone only when a complete walk no longer shows it. So this read
- * is "open, or still in the book" and nothing else — it never decides an order is open or gone on
- * its own.
+ * the book's page at start 0 carries every open order, read whole from `QueryMyBuyOrders`, and a
+ * *complete* walk ends an order it no longer shows. CSFloat's is the `BUY` side of the same table
+ * on its venue, written by the own-book walk, which marks a row gone only when a complete walk no
+ * longer shows it. So this read is "open, or still in the book" and nothing else — it never decides
+ * an order is open or gone on its own.
  *
  * Three refusals, each because the alternative is a plausible lie:
  *
@@ -121,9 +121,9 @@ export type BuyOrderBook = {
 const MARKET_SURFACE = 'steam-market';
 const CSFLOAT_SURFACE = 'csfloat-buy-orders';
 /**
- * A bound, like every read here. Steam returns a whole account's orders on one `mylistings` page
- * and a CSFloat book is walked whole, so the list is small; `total` says so when it is not, rather
- * than a cut list reading as complete.
+ * A bound, like every read here. Steam's book carries a whole account's orders on its page at
+ * start 0 and a CSFloat book is walked whole, so the list is small; `total` says so when it is not,
+ * rather than a cut list reading as complete.
  */
 export const BUY_ORDER_BOOK_LIMIT = 1000;
 

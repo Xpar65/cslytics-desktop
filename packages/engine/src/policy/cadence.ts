@@ -128,8 +128,10 @@ export type DueInput = {
  * at most a few pages (`HISTORY_PAGES_PER_WALK` for the market history, `TRADE_HISTORY_PAGES_PER_WALK`
  * for executed trades), so an account whose log is deep is covered over several walks rather than
  * one; two minutes apart keeps the per-endpoint budget untouched and finishes a log of fifty pages
- * inside half an hour. The interval is the same in both tiers: a log is finished whether or not
- * anyone is looking at the account.
+ * inside half an hour. The market history's top alone may read more (`HISTORY_TOP_PAGES_PER_WALK`,
+ * twenty), so an account back after days without a read joins its coverage rather than reading the
+ * log again; a walk whose top read eight pages or more reads no older page. The interval is the same
+ * in both tiers: a log is finished whether or not anyone is looking at the account.
  */
 export const HISTORY_BACKFILL_EVERY_MS = 2 * 60_000;
 

@@ -186,8 +186,9 @@ export type { BuyOrderConfirmationSighting, ConfirmStepParams, OwedConfirmation,
 export type { RetrySender, RetrySenders } from './orchestrate/retry.js';
 export { attemptsMade, sendsThatCouldLand, settleNotApplied } from './kernel/not-applied.js';
 export type { DesiredStateRow, ObservationRow, ScopeKind } from './db/database.js';
-export { OrderService, STEAM_PROFILE, HISTORY_PAGES_PER_WALK } from './surfaces/orders.js';
-export type { VenueProfile, OrderClassification, HistoryCoverage } from './surfaces/orders.js';
+export { OrderService, STEAM_PROFILE, HISTORY_PAGES_PER_WALK, HISTORY_TOP_PAGES_PER_WALK, HISTORY_TOP_PAGE, HISTORY_PAGE, historyPageAt, historyMoney } from './surfaces/orders.js';
+export type { VenueProfile, OrderClassification, HistoryCoverage, HistoryPageAddress, KeyedHistoryEvent, KeyedHistoryPage, HistoryMoney } from './surfaces/orders.js';
+export { historyCoverageOf } from './db/market-history.js';
 export { TransferPlanner, MAX_TRADE_OFFER_ITEMS } from './policy/transfer-planner.js';
 export type { TransferPlan, TransferPreview, TransferRequest } from './policy/transfer-planner.js';
 export { TransferService } from './orchestrate/transfer.js';
@@ -208,5 +209,5 @@ export { InGameStoreStore, STORE_PURCHASE_OPEN_STATES, STORE_PURCHASE, STORE_HOP
 export type { StorePurchaseRow, StorePurchaseLineRow, StorePurchaseState, StoreSheetRow, StoreEntryRow, StoreHop, StorePurchaseParams } from './db/in-game-store.js';
 export { pageStorePurchases, readStorePurchase, readStoreSheet } from './read/queries/in-game-store.js';
 export type { StoreSheetView, StoreSheetEntryView, StorePurchaseView, StorePurchaseLineView, StorePurchasePage } from './read/queries/in-game-store.js';
-export { AdmissionRefused, DEFAULT_BUY_ORDER_ADMISSION, admissionPolicy, commitmentCapCents, requireFreshMoneyEvidence, walletAvailability } from './policy/wallet-admission.js';
+export { AdmissionRefused, DEFAULT_BUY_ORDER_ADMISSION, admissionPolicy, commitmentCapCents, requireFreshMoneyEvidence, strandedOrderUnitCents, walletAvailability, walletSpendable, type WalletSpendable } from './policy/wallet-admission.js';
 export type { AdmissionRefusalCode, BuyOrderAdmission, BuyOrderAdmissionPolicy, WalletAvailability } from './policy/wallet-admission.js';

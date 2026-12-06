@@ -189,6 +189,19 @@ export class LedgerStore {
     `).get(accountId) as { amount: number }).amount;
   }
 
+  /**
+   * What our purchases not yet settled are taking from the balance itself, in minor units: the
+   * reservations of a spend paid at once (an in-game store purchase), active or submitted and
+   * unobserved. A standing buy order's reservation is not one: it spends nothing until a listing
+   * reaches it (STORE-02).
+   */
+  spendingReservedCents(accountId: string): number {
+    return (this.db.raw().prepare(`
+      SELECT COALESCE(SUM(amount_cents), 0) AS amount FROM reservation
+      WHERE account_id=? AND ref_kind='STORE_PURCHASE' AND state IN ('ACTIVE','SUBMITTED_UNOBSERVED')
+    `).get(accountId) as { amount: number }).amount;
+  }
+
   economicEvents(accountId: string): EconomicEventRow[] {
     return this.db.raw().prepare(`SELECT * FROM economic_event WHERE account_id=? ORDER BY occurred_at, source_key`)
       .all(accountId) as EconomicEventRow[];
