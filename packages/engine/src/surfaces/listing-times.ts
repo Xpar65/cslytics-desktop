@@ -13,9 +13,20 @@ export { LISTING_TIMES_SURFACE } from '../db/listing-times.js';
  */
 export type ListingTimesOptions = { accountIds: readonly AccountId[]; since?: string };
 
-/** The first page the market page itself asks for, and the size of every page after it (corpus `steamcommunity.market.query-my-history`). */
+/**
+ * The first page, and the size of every page after it: fifty at a multiple of fifty (corpus
+ * `steamcommunity.market.query-my-history`, since 2026-12-07; twenty-five before, which Steam now
+ * refuses). A depth a record kept from then may sit on an odd multiple of twenty-five: the next
+ * older page is read from the multiple of fifty at or below it (`pageStart`), so nothing between
+ * is skipped, and what it reads again is a no-op.
+ */
 export const LISTING_TIMES_TOP_PAGE = 50;
-export const LISTING_TIMES_PAGE = 25;
+export const LISTING_TIMES_PAGE = 50;
+
+/** Where the older page that holds `depth` begins: the multiple of `LISTING_TIMES_PAGE` at or below it. */
+function pageStart(depth: number): number {
+  return depth - (depth % LISTING_TIMES_PAGE);
+}
 /** The pages one walk may read: the top, then up to four older ones, each on its own token. */
 export const LISTING_TIMES_PAGES_PER_WALK = 5;
 /** Older pages in a row with no listing time on any event, after which the backfill stops: the log is older than the field. */
@@ -98,7 +109,7 @@ export class ListingTimesService {
   }
 
   /**
-   * One walk: the newest page, `[0, 50]`, then older pages `[depth, 25]` while the backfill lasts,
+   * One walk: the newest page, `[0, 50]`, then older pages `[depth, 50]` while the backfill lasts,
    * the walk's pages last and nobody waits for the lane. The log grows at the top between walks, so
    * an offset read again later holds events already read, never skips one; the key makes a second
    * reading a no-op. The backfill stops for good at the log's end (`more` false or an empty page),
@@ -143,8 +154,9 @@ export class ListingTimesService {
       }
       while (!coverage.stopped && pages < this.pagesPerWalk()) {
         let page: MyHistoryActionsPage | null;
+        const at = pageStart(coverage.depth);
         try {
-          page = await read(coverage.depth, LISTING_TIMES_PAGE, options.yield);
+          page = await read(at, LISTING_TIMES_PAGE, options.yield);
         } catch (caught) {
           // A refused pair is Steam's rule about offsets, not a bad moment: asking again cannot help.
           if (errorMessage(caught).includes('query-my-history-refused')) { coverage = { ...coverage, stopped: 'query-my-history-refused' }; break; }
@@ -155,11 +167,11 @@ export class ListingTimesService {
         const gap: ListingTimesCoverage['gap'] = coverage.gap;
         if (gap && gap.anchorAt !== null && page.events.some((event) => event.occurredAt <= gap.anchorAt!)) {
           // The gap is closed: what lies below its anchor was read before. Back to where the backfill stood.
-          coverage = { depth: Math.max(coverage.depth + LISTING_TIMES_PAGE, gap.depth), dry: 0, last: coverage.last, ...(gap.stopped ? { stopped: gap.stopped } : {}) };
+          coverage = { depth: Math.max(at + LISTING_TIMES_PAGE, gap.depth), dry: 0, last: coverage.last, ...(gap.stopped ? { stopped: gap.stopped } : {}) };
           continue;
         }
         const dry: number = page.events.some((event) => event.listedAt !== undefined) ? 0 : coverage.dry + 1;
-        coverage = { ...coverage, depth: coverage.depth + LISTING_TIMES_PAGE, dry };
+        coverage = { ...coverage, depth: at + LISTING_TIMES_PAGE, dry };
         if (!page.events.length || !page.more) coverage.stopped = 'end';
         else if (before(page)) coverage.stopped = 'since';
         else if (dry >= LISTING_TIMES_DRY_PAGES) coverage.stopped = 'no-listing-times';

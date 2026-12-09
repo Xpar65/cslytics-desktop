@@ -40,8 +40,8 @@ export type MarketBuyOrder = {
 /**
  * One page of the account's book, as `SteamMarketPort.getMyListingsPage` reads it.
  *
- * The venue pages the book its own way: 50 rows at `start` 0, then 25 at a time from 50 (`[0, 50]`,
- * `[50, 25]`, `[75, 25]`, …). Any other `start` is refused before a request, with an error that
+ * The venue pages the book its own way: 50 rows at each multiple of 50 (`[0, 50]`, `[50, 50]`,
+ * `[100, 50]`, …; since 2026-12-07, 25 a page after the first before). Any other `start` is refused before a request, with an error that
  * names `query-my-listings-refused`, as the venue refuses any other pair; `count` is not honoured,
  * and a page holds what the venue's page holds. A page past the end throws
  * `query-my-listings-past-end`. Neither is an empty book.
@@ -265,9 +265,9 @@ function integerOrNull(value: unknown): number | null {
 export interface SteamMarketPort {
   /**
    * One page of the account's market history (`QueryMyHistory`): the read the history walk proves
-   * sales and purchases from, and the listing times read too. The venue answers only the pages its
-   * own page asks for, `[0, 50]` and then `[start + count, 25]`; any other pair is refused, and a
-   * refusal throws `query-my-history-refused`. Anything that is not a page throws, so an empty page
+   * sales and purchases from, and the listing times read too. The venue answers pages of 50 at each
+   * multiple of 50, `[0, 50]` and then `[start + count, 50]` (since 2026-12-07; `[start + count, 25]`
+   * before); a pair it refuses throws `query-my-history-refused`. Anything that is not a page throws, so an empty page
    * is only ever one the venue sent as a page. Only sales (type 3) and purchases (type 4) appear.
    * `more` false ends the log: the last page is the short one that says it, and an aligned page past
    * the end answers as an ordinary empty page with `more` false, never as a refusal.

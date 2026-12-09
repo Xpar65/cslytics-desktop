@@ -53,6 +53,10 @@ export class SteamMarketAdapter implements SteamMarketPort {
    * its referer. A refused page pair is HTTP 400 with `eResult` 8 and throws
    * `query-my-history-refused`; anything else that is not a page throws as malformed, so an empty
    * page is only ever one Steam sent as a page.
+   *
+   * Since 2026-12-07 the page is `{eResult, rgItems, cTotal}`: the events and the length of the
+   * whole log, and no `bMore`, so whether the log goes on is whether this page ends before `cTotal`.
+   * The earlier page, `{eResult, bMore, rgEvents}` with no count, is read too, by its `bMore`.
    */
   async getMyHistoryActionsPage(accountId: AccountId, start: number, count: number): Promise<MyHistoryActionsPage> {
     const url = `${MARKET_BASE}/actions?q=QueryMyHistory&qp=${encodeURIComponent(JSON.stringify([start, count]))}`;
@@ -63,10 +67,14 @@ export class SteamMarketAdapter implements SteamMarketPort {
     const data = raw?.data;
     if (response.status === 400 && Number(data?.eResult) === 8) throw new Error('query-my-history-refused');
     if (!response.ok) throw new Error(`QueryMyHistory failed: HTTP ${response.status}`);
-    if (!data || Number(data.eResult) !== 1 || typeof data.bMore !== 'boolean' || !Array.isArray(data.rgEvents)) {
+    const events = data?.rgItems ?? data?.rgEvents;
+    const total = minorUnits(data?.cTotal);
+    const more = typeof data?.bMore === 'boolean' ? data.bMore
+      : total !== null && Array.isArray(events) ? start + events.length < total : null;
+    if (!data || Number(data.eResult) !== 1 || more === null || !Array.isArray(events)) {
       throw new Error(`QueryMyHistory malformed: HTTP ${response.status}`);
     }
-    return { start, count, more: data.bMore, events: data.rgEvents.map(historyAction) };
+    return { start, count, more, events: events.map(historyAction) };
   }
 
   /**
@@ -75,11 +83,13 @@ export class SteamMarketAdapter implements SteamMarketPort {
    * `QueryMyBuyOrders` (`steamcommunity.market.query-my-buy-orders`), both on `GET /market/actions`.
    * `mylistings/render`, which answered all of it in one body, answers HTTP 404 since 2026-12-03.
    *
-   * Steam answers only the pages the market page asks for: `[0,50]`, then `[50,25]`, `[75,25]`, and
-   * so on; it refused `[0,25]` and `[50,50]`. So a `start` of 0 reads `[0,50]`, a start of 50 or
-   * more that is a multiple of 25 reads `[start,25]`, whatever `count` asks, and any other start
-   * throws `query-my-listings-refused` before a request is made. The page holds the active listings
-   * Steam sent, which may be fewer than were asked for, and `totalCount` is Steam's count of them.
+   * Steam answers only pages of fifty at a multiple of fifty: `[0,50]`, `[50,50]`, `[100,50]`, and so
+   * on (since 2026-12-07; until then it was `[0,50]` then `[50,25]`, `[75,25]`, which it now refuses).
+   * So a `start` that is a multiple of 50 reads `[start,50]`, whatever `count` asks, and any other
+   * start throws `query-my-listings-refused` before a request is made. The page holds the active
+   * listings Steam sent, which may be fewer than were asked for, and `totalCount` is Steam's count
+   * of them. Each read's rows and count are `rgItems` and `cTotal` since 2026-12-07, and their
+   * earlier names (`rgListings`, `cTotalListings`; `rgBuyOrders`, `cTotalBuyOrders`) are read too.
    *
    * The page at start 0 also carries the hold and confirmation categories and the standing buy
    * orders, each read whole with the same paging until Steam's count of it is reached. `bMore` is
@@ -95,7 +105,7 @@ export class SteamMarketAdapter implements SteamMarketPort {
    */
   async getMyListingsPage(accountId: AccountId, start: number, _count: number): Promise<MyListingsPage> {
     const size = actionPageSize(start);
-    if (size === null) throw new Error(`query-my-listings-refused: Steam pages the book 50 at 0, then 25 at a time, and has no page at ${start}`);
+    if (size === null) throw new Error(`query-my-listings-refused: Steam pages the book 50 at a time from 0, and has no page at ${start}`);
     const active = await this.listingsPage(accountId, 'active', start, size);
     const first = start === 0;
     return {
@@ -113,9 +123,9 @@ export class SteamMarketAdapter implements SteamMarketPort {
   /** One `QueryMyListings` page of one category: its rows, and Steam's count of the category. */
   private async listingsPage(accountId: AccountId, category: ListingsCategory, start: number, count: number): Promise<{ rows: MarketListing[]; total: number }> {
     const data = await this.queryAction(accountId, 'QueryMyListings', [start, count, { bGetAllData: true, category }], `${MARKET_BASE}/activelistings`, 'query-my-listings');
-    const rows = data['rgListings'];
+    const rows = data['rgItems'] ?? data['rgListings'];
     if (Number(data['eResult']) === 8 && (!Array.isArray(rows) || rows.length === 0)) throw new Error('query-my-listings-past-end');
-    const total = minorUnits(data['cTotalListings']);
+    const total = minorUnits(data['cTotal'] ?? data['cTotalListings']);
     if (Number(data['eResult']) !== 1 || !Array.isArray(rows) || total === null) throw new Error(`QueryMyListings malformed: the ${category} page at ${start}`);
     return { rows: rows.map(queryListing), total };
   }
@@ -129,9 +139,9 @@ export class SteamMarketAdapter implements SteamMarketPort {
   private async wholeBuyOrders(accountId: AccountId): Promise<MarketBuyOrder[]> {
     return walkWhole('QueryMyBuyOrders', async (start, count) => {
       const data = await this.queryAction(accountId, 'QueryMyBuyOrders', [start, count, true], `${MARKET_BASE}/buyorders`, 'query-my-buy-orders');
-      const rows = data['rgBuyOrders'];
+      const rows = data['rgItems'] ?? data['rgBuyOrders'];
       if (Number(data['eResult']) === 8 && (!Array.isArray(rows) || rows.length === 0)) throw new Error('query-my-buy-orders-past-end');
-      const total = minorUnits(data['cTotalBuyOrders']);
+      const total = minorUnits(data['cTotal'] ?? data['cTotalBuyOrders']);
       if (Number(data['eResult']) !== 1 || !Array.isArray(rows) || total === null) throw new Error(`QueryMyBuyOrders malformed: the page at ${start}`);
       return { rows: rows.map(queryBuyOrder), total };
     });
@@ -661,25 +671,27 @@ function walletQueryIn(value: unknown, depth: number): Record<string, unknown> |
 /** A category of `QueryMyListings`, as the market page names them. */
 type ListingsCategory = 'active' | 'onhold' | 'pendingconfirmation';
 
+/** The rows in one page of a `QueryMy*` read: fifty, at each multiple of fifty (since 2026-12-07). */
+const ACTION_PAGE = 50;
+
 /**
- * How many rows the market page asks its `QueryMy*` reads for at `start`: 50 at 0, then 25 at each
- * multiple of 25 from 50. `null` for any other start, a pair Steam refuses (corpus
- * `steamcommunity.concept.market-actions`).
+ * How many rows a `QueryMy*` read asks for at `start`: 50 at each multiple of 50. `null` for any
+ * other start, a pair Steam refuses (corpus `steamcommunity.concept.market-actions`). Until
+ * 2026-12-07 the pages after the first were 25; Steam refuses `[50,25]` since.
  */
 function actionPageSize(start: number): number | null {
-  if (start === 0) return 50;
-  return Number.isSafeInteger(start) && start >= 50 && start % 25 === 0 ? 25 : null;
+  return Number.isSafeInteger(start) && start >= 0 && start % ACTION_PAGE === 0 ? ACTION_PAGE : null;
 }
 
 /**
- * Reads pages `[0,50]`, `[50,25]`, `[75,25]`, … until Steam's count is reached. A page that comes
+ * Reads pages `[0,50]`, `[50,50]`, `[100,50]`, … until Steam's count is reached. A page that comes
  * back empty or short before then, or with another count, means the list changed while it was read,
  * and throws: the walk is not whole, and only a whole one may say what is absent (rule 5).
  */
 async function walkWhole<T>(what: string, read: (start: number, count: number) => Promise<{ rows: T[]; total: number }>): Promise<T[]> {
   const rows: T[] = [];
   let total: number | null = null;
-  for (let start = 0; ; start += start === 0 ? 50 : 25) {
+  for (let start = 0; ; start += ACTION_PAGE) {
     const count = actionPageSize(start)!;
     const page = await read(start, count);
     if (total !== null && page.total !== total) throw new Error(`${what} changed while it was read: ${total} then ${page.total}`);

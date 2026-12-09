@@ -44,12 +44,13 @@ export type OrderClassification = {
 };
 
 /**
- * The first page of the history the venue's own page asks for, and the size of every page after it.
- * `QueryMyHistory` answers `[0, 50]` and then `[start + count, 25]`, and refuses every other pair
- * (corpus `steamcommunity.market.query-my-history`).
+ * The first page of the history, and the size of every page after it. `QueryMyHistory` answers
+ * pages of fifty at a multiple of fifty, `[0, 50]`, `[50, 50]`, …, and refuses every count of
+ * twenty-five (corpus `steamcommunity.market.query-my-history`, since 2026-12-07; until then it
+ * answered `[0, 50]` and then `[start + count, 25]`).
  */
 export const HISTORY_TOP_PAGE = 50;
-export const HISTORY_PAGE = 25;
+export const HISTORY_PAGE = 50;
 
 /**
  * The pages one history walk may read: the top of the log, then as many older pages as are left.
@@ -59,14 +60,14 @@ export const HISTORY_PAGE = 25;
  * and 2026-10-19 each ended in a 429 at the same depth, and the account's sales never reached the
  * record. A walk reads what is new and extends its coverage by a few pages, and each page past the
  * first takes the endpoint's own token (`admitPage`), so eight pages cost what eight requests cost
- * rather than one. Eight pages are 225 events, which is what a walk could reach in five pages of
- * the old read's fifty when it began from the top.
+ * rather than one. Eight pages are 400 events at fifty a page (225 while the pages after the first
+ * were twenty-five, until 2026-12-07).
  */
 export const HISTORY_PAGES_PER_WALK = 8;
 
 /**
  * The pages the top of one history walk may read before it gives up joining the coverage: twenty,
- * which is 525 events (fifty, then nineteen of twenty-five).
+ * which is 1,000 events at fifty a page (525 while the pages after the first were twenty-five).
  *
  * The top must join what the record holds. One that outruns its pages restarts the coverage at what
  * it read, and the whole log below is read again, `HISTORY_PAGES_PER_WALK` pages a walk; until it
@@ -89,7 +90,8 @@ export type HistoryPageAddress = { start: number; count: number };
 
 /**
  * The page of the history that holds `offset`: the first fifty are the top page, and from fifty on
- * the pages are the 25-aligned ones the venue answers. Never `[25, 25]`, which overlaps the top.
+ * the pages are the `HISTORY_PAGE`-aligned ones the venue answers, counted from fifty. Never a page
+ * that overlaps the top.
  */
 export function historyPageAt(offset: number): HistoryPageAddress {
   if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('A history offset is a whole number');
@@ -251,8 +253,9 @@ export class OrderService {
    * One walk of the account's history (`QueryMyHistory`): the newest pages down to what the record
    * already holds, then, while the walk's pages last, older pages below its boundary.
    *
-   * The venue answers `[0, 50]` and then `[start + count, 25]`, newest first, with no total: `more`
-   * is its only word on whether the log goes on. An offset says nothing stable about an event, so a
+   * The venue answers `[0, 50]` and then `[start + count, 50]`, newest first; `more` is the port's
+   * word on whether the log goes on (the adapter reads it from the log's length since 2026-12-07,
+   * from the venue's `bMore` before). An offset says nothing stable about an event, so a
    * page is judged by the events on it, each under its key (`historyEventKey`). The top is read
    * until a page holds an event the record already has, which joins what was read to the coverage;
    * it also stops on an empty page, on `more` false, on a first walk once a page's oldest event is
