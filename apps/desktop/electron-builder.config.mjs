@@ -71,6 +71,12 @@ const config = {
     perMachine: false,
     artifactName: 'CSlytics-Setup-${version}.${ext}',
     shortcutName: 'CSlytics',
+    // The app's mark with an amber outline, so the setup file is told apart from the installed
+    // app. NSIS takes only .ico; `installer/installer-icon.svg` is its source, rendered at 1024
+    // and packed at 16 to 256. Kept outside `resources/`, which ships inside the app.
+    installerIcon: 'installer/installer-icon.ico',
+    uninstallerIcon: 'installer/installer-icon.ico',
+    installerHeaderIcon: 'installer/installer-icon.ico',
     differentialPackage: true,
     // The trading record and saved logins outlive an uninstall; removing them is the person's call.
     deleteAppDataOnUninstall: false
